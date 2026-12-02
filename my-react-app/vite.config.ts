@@ -5,6 +5,13 @@ import { defineConfig } from 'vite'
 export default defineConfig({
   base: process.env.VITE_BASE || '/',
   plugins: [react()],
+  resolve: {
+    extensions: ['.tsx', '.ts', '.mts', '.mjs', '.jsx', '.js', '.json'],
+  },
+  build: {
+    outDir: 'dist',
+    emptyOutDir: true,
+  },
   server: {
     host: true,
   },

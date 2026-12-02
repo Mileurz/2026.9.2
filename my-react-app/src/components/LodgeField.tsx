@@ -6,6 +6,7 @@ import type { NoiseParams } from '../perlin'
 import type { ColonyState } from '../simulation/Colony'
 import { carveRiver, cappedWaterN, defaultHydro } from '../simulation/Hydrology'
 import type { LodgePiece, LodgePieceKind } from '../simulation/Lodge'
+import { commitGlobe } from '../globe'
 import { LODGE_DRAW, bindWorldCull } from '../visual'
 
 /** Temporary instanced lodge mass. Replace later with a lodge GLB (chamber, sticks, mud plaster). */
@@ -13,11 +14,11 @@ import { LODGE_DRAW, bindWorldCull } from '../visual'
 const dummy = new Object3D()
 const tint = new Color()
 const COLORS: Record<LodgePieceKind, Color> = {
-  stick: new Color('#5c442c'),
-  branch: new Color('#4a3624'),
-  log: new Color('#322418'),
-  mud: new Color('#3e3228'),
-  reed: new Color('#5a6440'),
+  stick: new Color('#7a5840'),
+  branch: new Color('#6e4c34'),
+  log: new Color('#5c4434'),
+  mud: new Color('#5a4a3c'),
+  reed: new Color('#6a7048'),
 }
 
 const KINDS: LodgePieceKind[] = ['stick', 'branch', 'log', 'mud', 'reed']
@@ -44,6 +45,8 @@ function posePiece(
   field: HeightField,
   fit: number,
   hydro = defaultHydro,
+  openGap = false,
+  entranceYaw = 0,
 ) {
   const x = (piece.u - 0.5) * params.worldSize
   const z = (piece.v - 0.5) * params.worldSize
@@ -56,8 +59,14 @@ function posePiece(
   } else {
     dummy.rotation.set(Math.PI * 0.5 + piece.pitch, piece.yaw, piece.roll)
   }
-  dummy.scale.set(piece.sx * fit * LODGE_DRAW, piece.sy * fit * LODGE_DRAW, piece.sz * fit * LODGE_DRAW)
-  dummy.updateMatrix()
+  const facing = Math.cos(piece.yaw - entranceYaw)
+  const gap = openGap && piece.kind !== 'mud' && facing > 0.45 ? 0.18 : 1
+  dummy.scale.set(
+    piece.sx * fit * LODGE_DRAW * gap,
+    piece.sy * fit * LODGE_DRAW,
+    piece.sz * fit * LODGE_DRAW * gap,
+  )
+  commitGlobe(dummy, params.worldSize)
 }
 
 export function LodgeField({
@@ -107,11 +116,13 @@ export function LodgeField({
       const list = lodge.pieces.filter((p) => p.kind === kind).slice(0, MAX)
       const mesh = refs.current[kind]
       list.forEach((piece, i) => {
-        posePiece(piece, params, field, fit, hydro)
+        const openGap = lodge.stage === 'SMALL_BRANCH_PILE' || lodge.stage === 'EARLY_LODGE'
+        posePiece(piece, params, field, fit, hydro, openGap, lodge.entranceYaw)
         mesh?.setMatrixAt(i, dummy.matrix)
         if (mesh) {
           tint.copy(COLORS[kind])
-          tint.offsetHSL(0, 0, ((piece.yaw * 9) % 1) * 0.1 - 0.05)
+          const n = ((piece.yaw * 9.1 + piece.roll * 4.2) % 1 + 1) % 1
+          tint.offsetHSL((n - 0.5) * 0.06, 0, n * 0.2 - 0.08)
           mesh.setColorAt(i, tint)
         }
       })
@@ -134,7 +145,7 @@ export function LodgeField({
         frustumCulled={true}
         castShadow
       >
-        <cylinderGeometry args={[1, 0.62, 1, 5]} />
+        <cylinderGeometry args={[0.52, 1.05, 1, 5]} />
         <meshStandardMaterial color={COLORS.stick} roughness={0.97} metalness={0} />
       </instancedMesh>
       <instancedMesh
@@ -146,7 +157,7 @@ export function LodgeField({
         castShadow
         receiveShadow
       >
-        <cylinderGeometry args={[1, 0.7, 1, 6]} />
+        <cylinderGeometry args={[0.58, 1.08, 1, 5]} />
         <meshStandardMaterial color={COLORS.branch} roughness={0.95} metalness={0} />
       </instancedMesh>
       <instancedMesh
@@ -158,7 +169,7 @@ export function LodgeField({
         castShadow
         receiveShadow
       >
-        <cylinderGeometry args={[1, 0.76, 1, 7]} />
+        <cylinderGeometry args={[0.62, 1.12, 1, 6]} />
         <meshStandardMaterial color={COLORS.log} roughness={0.94} metalness={0} />
       </instancedMesh>
       <instancedMesh

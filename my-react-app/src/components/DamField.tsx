@@ -6,6 +6,7 @@ import type { NoiseParams } from '../perlin'
 import type { ColonyState } from '../simulation/Colony'
 import type { DamPiece, DamPieceKind } from '../simulation/Dam'
 import { carveRiver, cappedWaterN, defaultHydro } from '../simulation/Hydrology'
+import { commitGlobe } from '../globe'
 import { STEM_DRAW, bindWorldCull } from '../visual'
 
 /** Temporary instanced wood/mud/stone. Replace later with scanned stick/log/mud GLB pieces. */
@@ -13,11 +14,11 @@ import { STEM_DRAW, bindWorldCull } from '../visual'
 const dummy = new Object3D()
 const tint = new Color()
 const COLORS: Record<DamPieceKind, Color> = {
-  branch: new Color('#6a4a30'),
-  log: new Color('#4e3826'),
-  mud: new Color('#4a3c30'),
-  stone: new Color('#6e6a64'),
-  vegetation: new Color('#4a5840'),
+  branch: new Color('#8b623c'),
+  log: new Color('#7a5340'),
+  mud: new Color('#6e5a48'),
+  stone: new Color('#8a8680'),
+  vegetation: new Color('#5c6a46'),
 }
 
 const KINDS: DamPieceKind[] = ['branch', 'log', 'mud', 'stone', 'vegetation']
@@ -44,6 +45,9 @@ function posePiece(
   field: HeightField,
   fit: number,
   hydro = defaultHydro,
+  segmentCount = 0,
+  raised = 1,
+  foundation = 1,
 ) {
   const x = (piece.u - 0.5) * params.worldSize
   const z = (piece.v - 0.5) * params.worldSize
@@ -54,8 +58,12 @@ function posePiece(
   } else {
     dummy.rotation.set(piece.pitch * 0.4, piece.yaw, piece.roll)
   }
-  dummy.scale.set(piece.sx * fit * STEM_DRAW, piece.sy * fit * STEM_DRAW, piece.sz * fit * STEM_DRAW)
-  dummy.updateMatrix()
+  const mid = segmentCount > 0 ? Math.floor(segmentCount / 2) : -1
+  const opened = Boolean(hydro.gapOpen) && piece.structural && piece.segmentIndex === mid
+  const built = piece.structural ? 0.32 + 0.68 * Math.min(1, foundation * (0.2 + 0.8 * raised)) : 1
+  const along = opened ? 0.08 : built
+  dummy.scale.set(piece.sx * fit * STEM_DRAW, piece.sy * fit * STEM_DRAW * along, piece.sz * fit * STEM_DRAW)
+  commitGlobe(dummy, params.worldSize)
 }
 
 export function DamField({
@@ -85,7 +93,9 @@ export function DamField({
 
   useFrame(() => {
     const dam = colonyRef.current.dam
-    const key = `${dam?.pieces.length ?? 0}|${(dam?.completion ?? 0).toFixed(3)}|${(colonyRef.current.hydro?.upstreamLevel ?? 0).toFixed(3)}`
+    const gap = colonyRef.current.hydro?.gapOpen ? 1 : 0
+    const built = dam?.segments?.map((seg) => `${seg.foundation}${seg.raised}${seg.seal}`).join('') ?? ''
+    const key = `${dam?.pieces.length ?? 0}|${(dam?.completion ?? 0).toFixed(3)}|${gap}|${built}`
     if (key === finger.current) return
     finger.current = key
     if (!dam?.pieces?.length) {
@@ -105,11 +115,22 @@ export function DamField({
       const list = dam.pieces.filter((p) => p.kind === kind).slice(0, MAX)
       const mesh = refs.current[kind]
       list.forEach((piece, i) => {
-        posePiece(piece, params, field, fit, hydro)
+        const seg = dam.segments?.find((item) => item.index === piece.segmentIndex)
+        posePiece(
+          piece,
+          params,
+          field,
+          fit,
+          hydro,
+          dam.segments?.length ?? 0,
+          seg?.raised ?? 1,
+          seg?.foundation ?? 1,
+        )
         mesh?.setMatrixAt(i, dummy.matrix)
         if (mesh) {
           tint.copy(COLORS[kind])
-          tint.offsetHSL(0, 0, ((piece.yaw * 7) % 1) * 0.12 - 0.06)
+          const n = ((piece.yaw * 7.13 + piece.roll * 3.7 + piece.lift * 11) % 1 + 1) % 1
+          tint.offsetHSL((n - 0.5) * 0.07, (n - 0.45) * 0.16, (((piece.pitch * 5.4) % 1) + 1) % 1 * 0.26 - 0.1)
           mesh.setColorAt(i, tint)
         }
       })
@@ -131,8 +152,8 @@ export function DamField({
         args={[undefined, undefined, MAX]}
         castShadow
       >
-        <cylinderGeometry args={[1, 0.68, 1, 6]} />
-        <meshStandardMaterial color={COLORS.branch} roughness={0.96} metalness={0} envMapIntensity={0.1} />
+        <cylinderGeometry args={[0.55, 1.05, 1, 5]} />
+        <meshStandardMaterial color={COLORS.branch} roughness={0.92} metalness={0} envMapIntensity={0.14} />
       </instancedMesh>
       <instancedMesh
         ref={(node) => {
@@ -141,8 +162,8 @@ export function DamField({
         args={[undefined, undefined, MAX]}
         castShadow
       >
-        <cylinderGeometry args={[1, 0.78, 1, 7]} />
-        <meshStandardMaterial color={COLORS.log} roughness={0.94} metalness={0} envMapIntensity={0.1} />
+        <cylinderGeometry args={[0.62, 1.12, 1, 6]} />
+        <meshStandardMaterial color={COLORS.log} roughness={0.9} metalness={0} envMapIntensity={0.16} />
       </instancedMesh>
       <instancedMesh
         ref={(node) => {
@@ -152,7 +173,7 @@ export function DamField({
         receiveShadow
       >
         <sphereGeometry args={[1, 7, 6]} />
-        <meshStandardMaterial color={COLORS.mud} roughness={0.82} metalness={0} envMapIntensity={0.16} />
+        <meshStandardMaterial color={COLORS.mud} roughness={0.86} metalness={0} envMapIntensity={0.12} />
       </instancedMesh>
       <instancedMesh
         ref={(node) => {

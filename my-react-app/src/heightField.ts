@@ -1,5 +1,5 @@
-import { fbm2, noiseToColor, type NoiseParams } from './perlin'
-import { sampleSnow, sampleWater, shoreFoam, tintWithCover, type WeatherCover } from './weather'
+import { LAND_VERSION, fbm2, noiseToColor, type NoiseParams } from './perlin'
+import { sampleSnow, sampleWater, shoreFoam, tintWithCover, visualSnow, type WeatherCover } from './weather'
 
 export type HeightField = {
   width: number
@@ -47,6 +47,7 @@ function fieldKey(params: NoiseParams, offsetX: number, offsetY: number) {
     params.shapeAmount,
     params.seaLevel,
     params.mountains,
+    LAND_VERSION,
     offsetX,
     offsetY,
   ].join('|')
@@ -104,7 +105,7 @@ export function paintHeightField(
     const u = width <= 1 ? 0 : x / (width - 1)
     const v = height <= 1 ? 0 : y / (height - 1)
     let rgb = noiseToColor(values[i])
-    if (cover) rgb = tintWithCover(rgb, sampleSnow(cover, u, v), sampleWater(cover, u, v))
+    if (cover) rgb = tintWithCover(rgb, visualSnow(sampleSnow(cover, u, v), u, v, values[i]), sampleWater(cover, u, v))
     const foam = shoreFoam(
       (su, sv) => sampleHeightField(field, su, sv),
       (su, sv) => (cover ? sampleWater(cover, su, sv) : 0),

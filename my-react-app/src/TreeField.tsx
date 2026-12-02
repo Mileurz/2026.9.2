@@ -1,9 +1,10 @@
 import { useFrame } from '@react-three/fiber'
 import { useLayoutEffect, useRef, type MutableRefObject } from 'react'
 import { Color, Group, Mesh, MeshStandardMaterial, type Object3D } from 'three'
+import { commitGlobe } from './globe'
 import { getHeightField, sampleHeightField, type HeightField } from './heightField'
 import type { NoiseParams } from './perlin'
-import { CatalogTree } from './TreeMeshes'
+import { CatalogTree, FallenLog } from './TreeMeshes'
 import { DEFAULT_TREE_KIND, isTreeKind, type TreeKind } from './treeCatalog'
 import {
   carveRiver,
@@ -15,7 +16,7 @@ import {
 } from './simulation/Hydrology'
 import { sampleSnow, sampleWater, type WeatherCover, type WeatherKind } from './weather'
 import type { ColonyState } from './simulation/Colony'
-import { findTree } from './simulation/TreeResource'
+import { fallenTrunkVisible, findTree } from './simulation/TreeResource'
 
 export type TreeSpot = {
   id: string
@@ -113,19 +114,16 @@ export function scatterTreesOnLand(
 
 function surfaceY(
   params: NoiseParams,
-  cover: WeatherCover,
   offset: Offset,
   u: number,
   v: number,
 ) {
   const field = getHeightField(params, offset.x, offset.y)
   const n = carveRiver(sampleHeightField(field, u, v), u, v, params.seaLevel)
-  const snow = sampleSnow(cover, u, v)
-  const pond = sampleWater(cover, u, v)
   return {
     n,
-    pond,
-    y: n * params.height + snow * 0.55 + pond * 0.32,
+    pond: 0,
+    y: n * params.height,
   }
 }
 
@@ -174,6 +172,8 @@ function PlantedTree({
 }) {
   const ref = useRef<Group>(null)
   const fallRef = useRef<Group>(null)
+  const canopyRef = useRef<Group>(null)
+  const logRef = useRef<Group>(null)
   const stumpRef = useRef<Mesh>(null)
   const gnawRef = useRef<Mesh>(null)
   const frost = useRef(0)
@@ -201,17 +201,24 @@ function PlantedTree({
       return
     }
     group.visible = true
-    if (marked || skip.current % 16 === 0) {
-      const { y } = surfaceY(params, coverRef.current, offsetRef.current, spot.u, spot.v)
+    if (marked || skip.current % 16 === 0 || group.position.lengthSq() < 1) {
+      const { y } = surfaceY(params, offsetRef.current, spot.u, spot.v)
       group.position.set(
         (spot.u - 0.5) * params.worldSize,
         y,
         (spot.v - 0.5) * params.worldSize,
       )
+      group.rotation.set(0, 0, 0)
+      commitGlobe(group, params.worldSize)
     }
     if (fall && res) {
       fall.rotation.set(0, res.fallHeading, 0)
       fall.rotateX(res.fallProgress * res.fallProgress * Math.PI * 0.5)
+    }
+    const landed = Boolean(res && res.fallProgress >= 0.98)
+    if (canopyRef.current) canopyRef.current.visible = !landed
+    if (logRef.current) {
+      logRef.current.visible = Boolean(landed && kind !== 'rock' && res && fallenTrunkVisible(res))
     }
     if (stumpRef.current) stumpRef.current.visible = Boolean(res && (res.chewProgress > 0.18 || res.fallProgress > 0))
     if (gnawRef.current) {
@@ -222,11 +229,11 @@ function PlantedTree({
     if (weather === 'snow') {
       if (piled < 0.002 && frost.current > 0.2) frost.current = 0
       const pace = running ? speed : 0.18
-      frost.current = Math.min(1, frost.current + dt * (0.08 + pace * 0.1) * intensity)
+      frost.current = Math.min(0.28, frost.current + dt * (0.05 + pace * 0.06) * intensity)
     } else {
-      frost.current = Math.min(1, piled / 0.55)
+      frost.current = Math.min(0.28, piled / 1.35)
     }
-    if (needDust) dustTree(group, frost.current)
+    if (needDust) dustTree(group, frost.current * 0.45)
   })
 
   const cut = 0.05 / Math.max(0.35, spot.scale)
@@ -250,7 +257,12 @@ function PlantedTree({
         <meshStandardMaterial color="#6a4e32" roughness={0.86} />
       </mesh>
       <group ref={fallRef} rotation={[0, spot.yaw, 0]}>
-        <CatalogTree kind={kind} id={spot.id} />
+        <group ref={canopyRef}>
+          <CatalogTree kind={kind} id={spot.id} />
+        </group>
+        <group ref={logRef} visible={false}>
+          <FallenLog id={spot.id} />
+        </group>
       </group>
     </group>
   )

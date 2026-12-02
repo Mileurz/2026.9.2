@@ -1,5 +1,5 @@
 import { useFrame } from '@react-three/fiber'
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, type MutableRefObject } from 'react'
 import {
   AdditiveBlending,
   BufferAttribute,
@@ -12,9 +12,13 @@ import type { WeatherKind } from './weather'
 function StarField({
   worldSize,
   intensity,
+  reduceMotion,
+  paused,
 }: {
   worldSize: number
   intensity: number
+  reduceMotion: boolean
+  paused: boolean
 }) {
   const pointsRef = useRef<Points>(null)
   const count = 520
@@ -42,20 +46,18 @@ function StarField({
   useFrame(({ clock }) => {
     const mat = pointsRef.current?.material
     if (!mat || Array.isArray(mat)) return
+    const steady = 0.46 + intensity * 0.22
+    if (reduceMotion || paused) {
+      mat.opacity = steady
+      return
+    }
     const t = clock.elapsedTime
-    mat.opacity = 0.42 + intensity * 0.28 + Math.sin(t * 1.4) * 0.08
+    mat.opacity = steady + Math.sin(t * 0.35) * 0.03
   })
 
   return (
-    <points ref={pointsRef} geometry={geometry} frustumCulled={false} raycast={() => {}}>
-      <pointsMaterial
-        color="#eef4ff"
-        size={0.045}
-        sizeAttenuation
-        transparent
-        opacity={0.7}
-        depthWrite={false}
-      />
+    <points ref={pointsRef} geometry={geometry} frustumCulled={false}>
+      <pointsMaterial color="#eef4ff" size={0.045} sizeAttenuation transparent opacity={0.7} depthWrite={false} />
     </points>
   )
 }
@@ -64,10 +66,12 @@ function AuroraField({
   worldSize,
   intensity,
   speed,
+  paused,
 }: {
   worldSize: number
   intensity: number
   speed: number
+  paused: boolean
 }) {
   const pointsRef = useRef<Points>(null)
   const count = 2400
@@ -117,11 +121,10 @@ function AuroraField({
   useFrame(({ clock }, dt) => {
     const attr = pointsRef.current?.geometry.attributes.position
     const colorAttr = pointsRef.current?.geometry.attributes.color
-    if (!attr || !colorAttr) return
+    if (!attr || !colorAttr || paused) return
     const t = clock.elapsedTime
     const pace = 0.35 + speed * 0.25
     const half = worldSize * 0.62
-
     for (let i = 0; i < count; i += 1) {
       let x = attr.getX(i)
       let y = attr.getY(i)
@@ -166,18 +169,23 @@ export function SkyField({
   worldSize,
   intensity,
   speed,
+  reduceMotion = false,
+  colonyRef,
 }: {
   weather: WeatherKind
   worldSize: number
   intensity: number
   speed: number
+  reduceMotion?: boolean
+  colonyRef?: MutableRefObject<{ clock?: { paused?: boolean } }>
 }) {
+  const paused = Boolean(colonyRef?.current.clock?.paused)
   if (weather !== 'night' && weather !== 'aurora') return null
   return (
     <group>
-      <StarField worldSize={worldSize} intensity={intensity} />
+      <StarField worldSize={worldSize} intensity={intensity} reduceMotion={reduceMotion} paused={paused} />
       {weather === 'aurora' ? (
-        <AuroraField worldSize={worldSize} intensity={intensity} speed={speed} />
+        <AuroraField worldSize={worldSize} intensity={intensity} speed={reduceMotion ? 0 : speed} paused={paused} />
       ) : null}
     </group>
   )

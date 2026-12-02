@@ -1,3 +1,5 @@
+import { valleyAxis as sharedAxis, valleyElevation } from './simulation/Valley'
+
 const PERM_SIZE = 256
 
 function fade(t: number) {
@@ -190,6 +192,9 @@ export function completeParams(params: Partial<NoiseParams> | null | undefined):
   return { ...defaultNoiseParams, ...params }
 }
 
+/** Bump when bank landforms change so the height-field cache rebuilds. */
+export const LAND_VERSION = 17
+
 export const defaultNoiseParams: NoiseParams = {
   octaves: 5,
   persistence: 0.48,
@@ -250,6 +255,41 @@ export function shapeNoise(value: number, shape: ShapeOp, amount: number) {
   }
 }
 
+function smooth01(a: number, b: number, x: number) {
+  const t = Math.min(1, Math.max(0, (x - a) / Math.max(1e-6, b - a)))
+  return t * t * (3 - 2 * t)
+}
+
+function valleyAxis(u: number, _ox: number) {
+  return sharedAxis(u)
+}
+
+function hill(u: number, v: number, cu: number, cv: number, ru: number, rv: number, amp: number) {
+  const du = (u - cu) / ru
+  const dv = (v - cv) / rv
+  return amp * Math.exp(-0.5 * (du * du + dv * dv))
+}
+
+/** The demonstration valley. Banks and the channel come from the shared surface. */
+function hydroBasin(u: number, v: number) {
+  return valleyElevation(u, v)
+}
+
+/** Broad, camera-facing landforms. Shore stays low so the channel remains the valley floor. */
+function bankLandforms(u: number, v: number, ox: number, oy: number) {
+  const axis = valleyAxis(u, ox)
+  const away = Math.abs(v - axis)
+  const shore = smooth01(0.028, 0.1, away)
+  if (shore <= 0) return 0
+  const front = hill(u, v, 0.7 + ox * 0.035, axis - 0.2 + oy * 0.02, 0.32, 0.2, 0.22)
+  const back = hill(u, v, 0.28 + oy * 0.03, axis + 0.19 + ox * 0.02, 0.36, 0.22, 0.13)
+  const mid = hill(u, v, 0.5 + ox * 0.02, axis + 0.27, 0.24, 0.17, 0.09)
+  const terrace = shore * 0.055
+  const bank = shore * 0.07 * smooth01(0.06, 0.22, away)
+  const roll = 0.028 * (0.5 + 0.5 * perlin2(u * 1.15 + ox, v * 1.1 + oy)) * shore
+  return (front + back + mid + terrace + bank + roll) * shore
+}
+
 function fbmRaw(
   x: number,
   y: number,
@@ -307,16 +347,15 @@ export function fbm2(
   const py = y + offsetY
 
   const n = fbmRaw(px, py, octaves, frequency, persistence, lacunarity)
-
-  const aboveSea = n - seaLevel
-  if (aboveSea < 0) {
-    return shapeNoise(Math.max(-1, aboveSea * 0.55), params.shape, params.shapeAmount)
-  }
-
-  const plains = Math.pow(aboveSea, 1.65) * 0.48
-  const ridged = Math.pow(1 - Math.abs(n), 1.45) * mountains * Math.pow(aboveSea, 0.7)
-  const height = plains + ridged
-  return shapeNoise(Math.max(0, Math.min(1, height)), params.shape, params.shapeAmount)
+  const basin = hydroBasin(x, y)
+  const away = Math.abs(y - sharedAxis(x))
+  const mask = smooth01(0.055, 0.12, away)
+  const texture = n * 0.006 * mask
+  const forms = bankLandforms(x, y, offsetX, offsetY) * 0.22 * mask
+  const height = Math.min(0.92, Math.max(0.01, basin + texture + forms))
+  void seaLevel
+  void mountains
+  return shapeNoise(height, params.shape, params.shapeAmount)
 }
 
 function mixRgb(

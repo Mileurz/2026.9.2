@@ -11,6 +11,7 @@ import {
   sceneAtmosphere,
   stepWeather,
   tintWithCover,
+  visualSnow,
   type WeatherCover,
   type WeatherKind,
 } from './weather'
@@ -58,9 +59,9 @@ function VoxelTerrain({
         const n = sampleHeightField(field, (x + 0.5) / GRID, (z + 0.5) / GRID)
         const u = (x + 0.5) / GRID
         const v = (z + 0.5) / GRID
-        const snow = sampleSnow(coverRef.current, u, v)
+        const snow = visualSnow(sampleSnow(coverRef.current, u, v), u, v, n)
         const pond = sampleWater(coverRef.current, u, v)
-        const top = n * params.height + snow * 0.55 + pond * 0.32
+        const top = n * params.height
         const layers = Math.max(1, Math.min(MAX_LAYERS, Math.round((top - y0) / cell)))
         const [r, g, b] = tintWithCover(noiseToColor(n), snow, pond)
         tint.setRGB(r / 255, g / 255, b / 255)

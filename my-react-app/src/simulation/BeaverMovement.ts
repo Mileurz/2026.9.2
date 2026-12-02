@@ -5,7 +5,7 @@ import type { BeaverAgent, BeaverTask } from './Beaver'
 import { canBuild, canChew, emptyReproduction, roamFor, stageSpeed, stepPopulation } from './Population'
 import { emptySuccession, stepSuccession } from './Succession'
 import { applySeasonKnobs, emptySeason, stepSeasonFromDays } from './Season'
-import { emptyClock, ensureClock } from './SimulationEngine'
+import { emptyClock, ensureClock, SECONDS_PER_SIM_DAY } from './SimulationEngine'
 import { emptyWildlife, stepWildlife } from './Wildlife'
 import {
   beginDispersal,
@@ -22,10 +22,12 @@ import {
 import { colonyStorage, ensureKnobs, fitColonyToLand, type ColonyState } from './Colony'
 import { ensureHistory, recordTimeline } from './Timeline'
 import {
+  damIncomplete,
   damWorkSlot,
   emptyDam,
   maintainDam,
   placeBranchOnDam,
+  stepDamClock,
 } from './Dam'
 import {
   emptyLodge,
@@ -45,6 +47,8 @@ import {
   stepHydrology,
   type HydroState,
 } from './Hydrology'
+import { emptyStorm, emptyTown, rainFactor, stepTown } from './Town'
+import { metresToUv } from './Scale'
 import {
   approachBranch,
   approachPoint,
@@ -52,14 +56,18 @@ import {
   emptyForest,
   findBranch,
   findTree,
+  harvestBlocksNewCut,
   indexForest,
   isBranchBuildable,
   isTreeValidTarget,
-  pickBuildingBranch,
+  markBranchUnreachable,
+  noteBranchPickup,
+  pickHarvestBranch,
   pickPreferredTree,
   stepForest,
   syncForest,
   type BranchResource,
+  type ForestState,
   type TreeSeed,
 } from './TreeResource'
 
@@ -124,7 +132,15 @@ function walkable(world: BeaverWorld, u: number, v: number, loose = false) {
 }
 
 function landJob(task: BeaverTask) {
-  return task === 'MOVE_TO_TREE' || task === 'CHEW_TREE' || task === 'COLLECT_BRANCH' || task === 'MOVE_TO_BRANCH'
+  return (
+    task === 'MOVE_TO_TREE' ||
+    task === 'CHEW_TREE' ||
+    task === 'COLLECT_BRANCH' ||
+    task === 'MOVE_TO_BRANCH' ||
+    task === 'FIND_TREE' ||
+    task === 'FIND_BRANCH' ||
+    task === 'FIND_BUILDING_MATERIAL'
+  )
 }
 
 function denSlot(b: BeaverAgent, home: { u: number; v: number }) {
@@ -241,6 +257,21 @@ function pickPatrol(b: BeaverAgent, salt: number) {
   return { u, v: clamp(riverCenter(u) + side * 0.03, 0.08, 0.92) }
 }
 
+function pickWoods(b: BeaverAgent, salt: number) {
+  const span = roamFor(b)
+  const along = b.homeLocation.u + (hash(b.id, salt) - 0.5) * span
+  const u = clamp(along, 0.1, 0.9)
+  const riverV = riverCenter(u)
+  const side = b.v >= riverV ? 1 : hash(b.id, salt + 4) > 0.42 ? 1 : -1
+  const inland = 0.055 + hash(b.id, salt + 6) * Math.min(0.2, span * 0.7)
+  return { u, v: clamp(riverV + side * inland, 0.08, 0.92) }
+}
+
+function sendToWoods(b: BeaverAgent, salt: number, task: 'FIND_TREE' | 'FIND_BRANCH' | 'FIND_BUILDING_MATERIAL') {
+  const p = pickWoods(b, salt)
+  setTask(b, task, p.u, p.v)
+}
+
 function dayFrac(days: number) {
   return ((days % 1) + 1) % 1
 }
@@ -316,8 +347,30 @@ function committedTree(b: BeaverAgent, colony: ColonyState) {
   return undefined
 }
 
-function assignTree(b: BeaverAgent, colony: ColonyState, world: BeaverWorld) {
-  void world
+function claimedBranchIds(colony: ColonyState, exceptId?: string) {
+  const ids = new Set<string>()
+  for (const other of colony.beavers) {
+    if (other.id === exceptId || other.carrying || !other.targetBranchId) continue
+    ids.add(other.targetBranchId)
+  }
+  return ids
+}
+
+function waitForHarvest(b: BeaverAgent) {
+  b.targetBranchId = null
+  if (
+    b.currentTask === 'FIND_BUILDING_MATERIAL' ||
+    b.currentTask === 'FIND_BRANCH' ||
+    b.currentTask === 'COLLECT_BRANCH' ||
+    b.currentTask === 'MOVE_TO_BRANCH' ||
+    b.currentTask === 'PICK_UP_BRANCH'
+  ) {
+    return
+  }
+  setTask(b, 'FIND_BUILDING_MATERIAL', b.u, b.v)
+}
+
+function assignStandingTree(b: BeaverAgent, colony: ColonyState) {
   const held = committedTree(b, colony)
   if (held && isTreeValidTarget(held)) {
     if (b.currentTask !== 'MOVE_TO_TREE' && b.currentTask !== 'CHEW_TREE') {
@@ -337,7 +390,29 @@ function assignTree(b: BeaverAgent, colony: ColonyState, world: BeaverWorld) {
   return true
 }
 
+function assignTree(b: BeaverAgent, colony: ColonyState, world: BeaverWorld) {
+  void world
+  if (b.carrying) return false
+  if (assignBuilding(b, colony)) return true
+  if (harvestBlocksNewCut(colony.forest, claimedBranchIds(colony), { u: b.u, v: b.v })) {
+    waitForHarvest(b)
+    return true
+  }
+  return assignStandingTree(b, colony)
+}
+
 function setTask(b: BeaverAgent, task: BeaverTask, u: number, v: number) {
+  const keepWood =
+    task === 'COLLECT_BRANCH' ||
+    task === 'MOVE_TO_BRANCH' ||
+    task === 'PICK_UP_BRANCH' ||
+    task === 'CARRY_TO_STORAGE' ||
+    task === 'TRANSPORT_BRANCH' ||
+    task === 'BUILD_DAM' ||
+    task === 'BUILD_LODGE' ||
+    task === 'DAM_MAINTENANCE' ||
+    task === 'LODGE_MAINTENANCE'
+  if (!keepWood && !b.carrying) b.targetBranchId = null
   if (b.currentTask === task) {
     if (
       task === 'MOVE_TO_TREE' ||
@@ -381,24 +456,64 @@ function committedBranch(b: BeaverAgent, colony: ColonyState) {
 function assignBuilding(b: BeaverAgent, colony: ColonyState) {
   const held = committedBranch(b, colony)
   if (held && isBranchBuildable(held) && held.carriedBy !== b.id) {
-    if (b.currentTask !== 'COLLECT_BRANCH' && b.currentTask !== 'PICK_UP_BRANCH') {
+    if (b.currentTask !== 'COLLECT_BRANCH' && b.currentTask !== 'PICK_UP_BRANCH' && b.currentTask !== 'MOVE_TO_BRANCH') {
       const p = approachBranch(held, { u: b.u, v: b.v })
       setTask(b, 'COLLECT_BRANCH', p.u, p.v)
     }
     return true
   }
-  const next = pickBuildingBranch(colony.forest, { u: b.u, v: b.v })
+  const claimed = claimedBranchIds(colony, b.id)
+  const from = { u: b.u, v: b.v }
+  let next = pickHarvestBranch(colony.forest, from, claimed)
+  if (!next) {
+    if (harvestBlocksNewCut(colony.forest, claimed, from)) {
+      b.targetBranchId = null
+      return false
+    }
+    let bestD = Infinity
+    for (const branch of colony.forest.branches) {
+      if (!branch.stored || !isBranchBuildable(branch) || claimed.has(branch.id)) continue
+      const d = Math.hypot(from.u - branch.u, from.v - branch.v)
+      if (d < bestD) {
+        bestD = d
+        next = branch
+      }
+    }
+  }
   if (!next) {
     b.targetBranchId = null
     return false
   }
+  b.targetTreeId = null
   b.targetBranchId = next.id
-  const p = approachBranch(next, { u: b.u, v: b.v })
+  const p = approachBranch(next, from)
   setTask(b, 'COLLECT_BRANCH', p.u, p.v)
   return true
 }
 
-function pickupBranch(b: BeaverAgent, branch: BranchResource) {
+function releaseStaleBranch(b: BeaverAgent, colony: ColonyState) {
+  if (b.carrying || !b.targetBranchId) return
+  const collecting =
+    b.currentTask === 'COLLECT_BRANCH' ||
+    b.currentTask === 'MOVE_TO_BRANCH' ||
+    b.currentTask === 'PICK_UP_BRANCH' ||
+    b.currentTask === 'FIND_BUILDING_MATERIAL' ||
+    b.currentTask === 'FIND_BRANCH'
+  if (!collecting) return
+  const branch = findBranch(colony.forest, b.targetBranchId)
+  if (!branch || !isBranchBuildable(branch) || branch.carriedBy) {
+    b.targetBranchId = null
+    return
+  }
+  if (b.taskAge > 6 && dist(b, branch.u, branch.v) > 0.02) {
+    markBranchUnreachable(branch)
+    b.targetBranchId = null
+    b.taskAge = 0
+  }
+}
+
+function pickupBranch(b: BeaverAgent, branch: BranchResource, forest: ForestState) {
+  noteBranchPickup(forest, branch)
   branch.carriedBy = b.id
   branch.availability = false
   branch.stored = false
@@ -409,8 +524,8 @@ function pickupBranch(b: BeaverAgent, branch: BranchResource) {
 
 function chooseCarryGoal(b: BeaverAgent, colony: ColonyState): 'dam' | 'lodge' | 'cache' {
   const cache = colony.season?.cache ?? 0
-  const build = colony.season?.build ?? 1
   if (!colony.willDam) return cache > 0.4 ? 'cache' : 'lodge'
+  if (damIncomplete(colony.dam)) return 'dam'
   if (
     colony.dam.pieces.length >= 4 &&
     colony.lodge.locked &&
@@ -420,20 +535,13 @@ function chooseCarryGoal(b: BeaverAgent, colony: ColonyState): 'dam' | 'lodge' |
   ) {
     return 'lodge'
   }
-  if (colony.dam.completion < 0.82 && build > 0.16) {
-    if (colony.dam.pieces.length < 8) return 'dam'
-    if (b.lifeStage !== 'kit' && hash(b.id, 21) < 0.78) return 'dam'
-  }
-  if (colony.dam.completion >= 0.82) {
-    if (cache > 0.4) return 'cache'
-    if (colony.lodge.stage !== 'MATURE_LODGE') return 'lodge'
-    return hash(b.id, 23) > 0.5 ? 'cache' : 'lodge'
-  }
+  if (cache > 0.4) return 'cache'
+  if (colony.lodge.stage !== 'MATURE_LODGE') return 'lodge'
   if (cache > 0.55 && hash(b.id, 22) < cache * 0.4) return 'cache'
-  if (!lodgeReady(colony.lodge, colony.dam, colony.hydro) || !colony.lodge.locked) return 'dam'
+  if (!lodgeReady(colony.lodge, colony.dam, colony.hydro) || !colony.lodge.locked) return cache > 0.3 ? 'cache' : 'lodge'
   const behind = colony.lodge.materialAmount < colony.dam.materialAmount * 0.68
   if (b.sex === 'female' && colony.lodge.stage !== 'MATURE_LODGE' && behind) return 'lodge'
-  return 'dam'
+  return cache > 0.35 ? 'cache' : 'lodge'
 }
 
 function haulSite(colony: ColonyState, goal: 'dam' | 'lodge' | 'cache' | null, beaverId = 'approach') {
@@ -450,7 +558,7 @@ function haulDest(b: BeaverAgent, world: BeaverWorld, colony: ColonyState) {
 }
 
 function damBusy(colony: ColonyState) {
-  return colony.willDam && colony.dam.completion < 0.82 && (colony.season?.build ?? 1) > 0.16
+  return Boolean(colony.willDam && damIncomplete(colony.dam))
 }
 
 function carryDestination(b: BeaverAgent, world: BeaverWorld, storage: { u: number; v: number }) {
@@ -493,7 +601,14 @@ function chooseTask(
     sendHome(b, colony, world)
     return
   }
-  if (resident && winter > 0.55 && (season?.ice ?? 0) > 0.45 && b.hunger < 0.58 && active < 0.62) {
+  if (
+    resident &&
+    winter > 0.55 &&
+    (season?.ice ?? 0) > 0.45 &&
+    b.hunger < 0.58 &&
+    active < 0.62 &&
+    !damBusy(colony)
+  ) {
     sendHome(b, colony, world)
     return
   }
@@ -533,7 +648,14 @@ function chooseTask(
     setTask(b, 'DISPERSE_ALONG_WATER', u, riverCenter(u))
     return
   }
-  if (homeD > roam) {
+  const foraging =
+    b.currentTask === 'FIND_TREE' ||
+    b.currentTask === 'MOVE_TO_TREE' ||
+    b.currentTask === 'CHEW_TREE' ||
+    b.currentTask === 'FIND_BRANCH' ||
+    b.currentTask === 'FIND_BUILDING_MATERIAL' ||
+    b.currentTask === 'COLLECT_BRANCH'
+  if (homeD > roam && !foraging) {
     sendHome(b, colony, world)
     return
   }
@@ -573,21 +695,25 @@ function chooseTask(
   }
   if (resident && canBuild(b) && damBusy(colony)) {
     b.carryGoal = 'dam'
-    if (pickBuildingBranch(colony.forest, { u: b.u, v: b.v }, 0.28)) {
-      setTask(b, 'FIND_BUILDING_MATERIAL', b.u, b.v)
+    if (assignTree(b, colony, world)) return
+    if (canChew(b)) {
+      sendToWoods(b, salt, 'FIND_TREE')
       return
     }
-    if (canChew(b) && assignTree(b, colony, world)) return
   }
   if (
     resident &&
     canBuild(b) &&
     (season?.build ?? 1) > 0.22 &&
-    (colony.lodge.stage !== 'MATURE_LODGE' && colony.lodge.locked) &&
-    pickBuildingBranch(colony.forest, { u: b.u, v: b.v }, 0.24)
+    colony.lodge.stage !== 'MATURE_LODGE' &&
+    colony.lodge.locked
   ) {
-    setTask(b, 'FIND_BUILDING_MATERIAL', b.u, b.v)
-    return
+    b.carryGoal = b.carryGoal ?? 'lodge'
+    if (assignBuilding(b, colony)) return
+    if (harvestBlocksNewCut(colony.forest, claimedBranchIds(colony), { u: b.u, v: b.v })) {
+      waitForHarvest(b)
+      return
+    }
   }
   const herb = (season?.green ?? 0) * 0.55 + (season?.vegetation ?? 0) * 0.45
   const woody = (season?.cache ?? 0) * 0.55 + (season?.feed ?? 0) * 0.45 + winter * 0.2
@@ -598,7 +724,7 @@ function chooseTask(
     b.currentTask !== 'CHEW_TREE' &&
     b.currentTask !== 'FIND_TREE'
   ) {
-    if (!assignTree(b, colony, world)) setTask(b, 'FIND_TREE', b.u, b.v)
+    if (!assignTree(b, colony, world)) sendToWoods(b, salt, 'FIND_TREE')
     return
   }
   if (winter > 0.4 && b.hunger > 0.42 && colony.storage) {
@@ -625,12 +751,17 @@ function chooseTask(
     canBuild(b) &&
     (season?.build ?? 1) > 0.2 &&
     colony.dam.pieces.length > 0 &&
-    colony.dam.completion < 0.82 &&
+    damIncomplete(colony.dam) &&
     b.hunger < 0.7 &&
     b.energy > 0.42
   ) {
     const site = damWorkSlot(colony.dam, b.id, 5)
     setTask(b, 'DAM_MAINTENANCE', site.u, site.v)
+    return
+  }
+  if (resident && canChew(b) && hash(b.id, salt) > 0.38) {
+    if (assignTree(b, colony, world)) return
+    sendToWoods(b, salt, 'FIND_TREE')
     return
   }
   if (resident && b.lifeStage === 'adult' && b.sex === 'male' && hash(b.id, salt) > 0.55) {
@@ -653,7 +784,9 @@ function chooseTask(
   }
 
   if (b.currentTask === 'REST' || b.currentTask === 'RETURN_HOME' || b.currentTask === 'CHEW_TREE') {
-    if (hash(b.id, salt) > 0.38) {
+    if (canChew(b) && hash(b.id, salt) > 0.32) {
+      sendToWoods(b, salt, 'FIND_TREE')
+    } else if (hash(b.id, salt) > 0.38) {
       const p = pickSwim(b, salt)
       setTask(b, 'SWIM', p.u, p.v)
     } else {
@@ -669,7 +802,7 @@ function chooseTask(
   }
   if (b.currentTask === 'SWIM') {
     if (b.hunger > 0.4 && canChew(b)) {
-      if (!assignTree(b, colony, world)) setTask(b, 'FIND_TREE', b.u, b.v)
+      if (!assignTree(b, colony, world)) sendToWoods(b, salt, 'FIND_TREE')
     } else {
       const p = pickShore(b, salt + 5)
       setTask(b, 'EXPLORE_SHORE', p.u, p.v)
@@ -695,12 +828,17 @@ function arrive(b: BeaverAgent, world: BeaverWorld, colony: ColonyState, partner
       chooseTask(b, world, colony, partner, salt + 1)
       break
     case 'FIND_TREE':
-      if (!assignTree(b, colony, world)) {
-        const p = pickShore(b, salt)
-        setTask(b, 'EXPLORE_SHORE', p.u, p.v)
-      }
+      if (!assignTree(b, colony, world)) sendToWoods(b, salt, 'FIND_TREE')
       break
     case 'MOVE_TO_TREE': {
+      if (assignBuilding(b, colony)) {
+        b.carryGoal = b.carryGoal ?? (damBusy(colony) ? 'dam' : b.carryGoal)
+        break
+      }
+      if (harvestBlocksNewCut(colony.forest, claimedBranchIds(colony), { u: b.u, v: b.v })) {
+        waitForHarvest(b)
+        break
+      }
       const tree = committedTree(b, colony)
       if (!tree || !isTreeValidTarget(tree)) {
         b.targetTreeId = null
@@ -712,9 +850,8 @@ function arrive(b: BeaverAgent, world: BeaverWorld, colony: ColonyState, partner
     }
     case 'FIND_BRANCH':
     case 'FIND_BUILDING_MATERIAL':
-      if (!assignBuilding(b, colony) && b.taskAge > 2.4) {
-        const p = pickShore(b, salt)
-        setTask(b, 'EXPLORE_SHORE', p.u, p.v)
+      if (!assignTree(b, colony, world)) {
+        sendToWoods(b, salt, b.currentTask === 'FIND_BRANCH' ? 'FIND_BRANCH' : 'FIND_BUILDING_MATERIAL')
       }
       break
     case 'MOVE_TO_BRANCH':
@@ -722,9 +859,9 @@ function arrive(b: BeaverAgent, world: BeaverWorld, colony: ColonyState, partner
       const branch = committedBranch(b, colony)
       if (!branch || !isBranchBuildable(branch)) {
         b.targetBranchId = null
-        if (!assignBuilding(b, colony)) setTask(b, 'RETURN_HOME', b.homeLocation.u, b.homeLocation.v)
+        if (!assignTree(b, colony, world)) setTask(b, 'FIND_BUILDING_MATERIAL', b.u, b.v)
       } else if (b.taskAge > 0.35) {
-        pickupBranch(b, branch)
+        pickupBranch(b, branch, colony.forest)
         const dest = haulDest(b, world, colony)
         setTask(b, 'TRANSPORT_BRANCH', dest.u, dest.v)
       }
@@ -733,7 +870,10 @@ function arrive(b: BeaverAgent, world: BeaverWorld, colony: ColonyState, partner
     case 'CARRY_TO_STORAGE':
     case 'TRANSPORT_BRANCH': {
       const site = haulSite(colony, b.carryGoal, b.id)
-      if (Math.hypot(b.u - site.u, b.v - site.v) < 0.016) {
+      if (
+        Math.hypot(b.u - site.u, b.v - site.v) < 0.05 ||
+        (b.carryGoal !== 'cache' && Math.hypot(b.u - colony.dam.siteU, b.v - colony.dam.siteV) < 0.055)
+      ) {
         if (b.carryGoal === 'cache') {
           const br = committedBranch(b, colony)
           if (br && br.carriedBy === b.id) {
@@ -755,25 +895,18 @@ function arrive(b: BeaverAgent, world: BeaverWorld, colony: ColonyState, partner
       break
     }
     case 'DAM_MAINTENANCE':
-      if (b.taskAge > 2.2) {
+      if (b.taskAge > 0.35) {
         maintainDam(colony.dam, world.field, world.params, b.id, { u: b.u, v: b.v })
         b.energy = clamp(b.energy - 0.04, 0.05, 1)
         b.carryGoal = damBusy(colony) ? 'dam' : b.carryGoal
-        if (!assignBuilding(b, colony)) {
-          if (damBusy(colony) && assignTree(b, colony, world)) break
-          const p = pickShore(b, salt)
-          setTask(b, 'EXPLORE_SHORE', p.u, p.v)
-        }
+        if (!assignTree(b, colony, world)) sendToWoods(b, salt, 'FIND_BUILDING_MATERIAL')
       }
       break
     case 'LODGE_MAINTENANCE':
       if (b.taskAge > 0.9) {
         maintainLodge(colony.lodge, b.id)
         b.energy = clamp(b.energy - 0.04, 0.05, 1)
-        if (!assignBuilding(b, colony)) {
-          const p = pickShore(b, salt)
-          setTask(b, 'EXPLORE_SHORE', p.u, p.v)
-        }
+        if (!assignTree(b, colony, world)) sendToWoods(b, salt, 'FIND_BUILDING_MATERIAL')
       }
       break
     case 'RETURN_HOME':
@@ -834,18 +967,39 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
   colony.history = ensureHistory(colony)
   if (colony.woodCollected === undefined) colony.woodCollected = 0
   if (colony.history.viewingId) return
-  if (simDt <= 0 && motionDt <= 0) return
   syncForest(colony.forest, world.seedTrees, world.params)
   indexForest(colony.forest, true)
+  if (simDt <= 0 && motionDt <= 0) return
   const prevHome = { u: colony.home.u, v: colony.home.v }
   stepSeasonFromDays(colony.season, colony.clock.days)
   applySeasonKnobs(colony.season, colony.knobs)
   const seated = fitColonyToLand(colony, world.field, world.params)
-  const eco = Math.min(8, Math.max(0, simDt))
-  const vis = Math.min(0.04, Math.max(0, motionDt))
-  const work = Math.min(0.55, vis + eco)
+  const eco = Math.max(0, simDt)
+  const vis = eco
+  const work = eco
+  void motionDt
   if (eco > 0) {
-    stepHydrology(colony.hydro, colony.dam, world.field, world.params, eco, colony.season.flow, colony.knobs.water)
+    stepDamClock(colony.dam, eco / SECONDS_PER_SIM_DAY)
+    if (!colony.town) colony.town = emptyTown()
+    if (!colony.storm) colony.storm = emptyStorm()
+    const rainDays = colony.storm.rainDays ?? 36
+    const rain = colony.storm.active
+      ? rainFactor(colony.storm.tDays, rainDays) * (colony.storm.intensity ?? 1)
+      : 0
+    colony.hydro.rainU0 = colony.storm.rainU0 ?? 0.02
+    colony.hydro.rainU1 = colony.storm.rainU1 ?? 0.28
+    colony.hydro.rainGain = 1
+    stepHydrology(
+      colony.hydro,
+      colony.dam,
+      world.field,
+      world.params,
+      eco,
+      colony.season.flow,
+      colony.knobs.water,
+      rain,
+    )
+    stepTown(colony.town, colony.storm, colony.hydro, eco)
   }
   world.hydro = colony.hydro
   const home = seated.home
@@ -886,7 +1040,7 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
     }
     b.taskAge += work
     b.energy = clamp(
-      b.energy - vis * 0.008 + (b.currentTask === 'REST' ? vis * 0.14 : 0),
+      b.energy - vis * 0.008 + (b.currentTask === 'REST' ? vis * 0.14 + eco * 0.03 : eco * 0.005),
       0.05,
       1,
     )
@@ -903,12 +1057,17 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
     ) {
       setTask(b, 'REST', b.u, b.v)
     }
+    releaseStaleBranch(b, colony)
     if (
       (b.currentTask === 'MOVE_TO_TREE' || b.currentTask === 'COLLECT_BRANCH') &&
       b.taskAge > 28 &&
       b.speed < 0.0008 &&
       dist(b, b.targetU, b.targetV) > 0.025
     ) {
+      if (b.currentTask === 'COLLECT_BRANCH') {
+        const stuck = findBranch(colony.forest, b.targetBranchId)
+        if (stuck) markBranchUnreachable(stuck)
+      }
       b.targetTreeId = null
       b.targetBranchId = null
       chooseTask(b, world, colony, partner, salt + 3)
@@ -937,21 +1096,20 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
     }
 
     if (b.currentTask === 'FIND_TREE') {
-      if (!assignTree(b, colony, world)) {
-        const p = pickShore(b, salt)
-        setTask(b, 'EXPLORE_SHORE', p.u, p.v)
+      if (!assignTree(b, colony, world) && (b.taskAge > 5.5 || dist(b, b.targetU, b.targetV) < 0.018)) {
+        sendToWoods(b, salt, 'FIND_TREE')
       }
     }
     if (b.currentTask === 'FIND_BRANCH' || b.currentTask === 'FIND_BUILDING_MATERIAL') {
-      const felled = findTree(colony.forest, b.targetTreeId)
-      const waitingFall =
-        !!felled && (felled.currentState === 'FALLING' || (felled.chewProgress >= 1 && !felled.branched))
-      if (!assignBuilding(b, colony) && !waitingFall && b.taskAge > 2.8) {
-        if (damBusy(colony) && canChew(b) && assignTree(b, colony, world)) {
+      if (assignBuilding(b, colony)) {
+        b.carryGoal = b.carryGoal ?? (damBusy(colony) ? 'dam' : b.carryGoal)
+      } else if (harvestBlocksNewCut(colony.forest, claimedBranchIds(colony), { u: b.u, v: b.v })) {
+        waitForHarvest(b)
+      } else if (b.taskAge > 4.2 || dist(b, b.targetU, b.targetV) < 0.018) {
+        if (damBusy(colony) && canChew(b) && assignStandingTree(b, colony)) {
           b.carryGoal = 'dam'
         } else {
-          const p = pickShore(b, salt)
-          setTask(b, 'EXPLORE_SHORE', p.u, p.v)
+          sendToWoods(b, salt, b.currentTask === 'FIND_BRANCH' ? 'FIND_BRANCH' : 'FIND_BUILDING_MATERIAL')
         }
       }
     }
@@ -962,12 +1120,18 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
       b.energy > 0.42 &&
       dist(b, b.homeLocation.u, b.homeLocation.v) > 0.022
     ) {
-      const tree = committedTree(b, colony)
-      if (tree && isTreeValidTarget(tree)) {
-        const stand = approachPoint(tree, { u: b.u, v: b.v })
-        setTask(b, 'MOVE_TO_TREE', stand.u, stand.v)
+      if (assignBuilding(b, colony)) {
+        b.carryGoal = b.carryGoal ?? (damBusy(colony) ? 'dam' : b.carryGoal)
+      } else if (harvestBlocksNewCut(colony.forest, claimedBranchIds(colony), { u: b.u, v: b.v })) {
+        waitForHarvest(b)
       } else {
-        chooseTask(b, world, colony, partner, salt + 2)
+        const tree = committedTree(b, colony)
+        if (tree && isTreeValidTarget(tree)) {
+          const stand = approachPoint(tree, { u: b.u, v: b.v })
+          setTask(b, 'MOVE_TO_TREE', stand.u, stand.v)
+        } else {
+          chooseTask(b, world, colony, partner, salt + 2)
+        }
       }
     }
     const awake = nightActive(colony.clock.days, colony.season?.winter ?? 0, b.id, colony.clock.speed)
@@ -993,23 +1157,29 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
     }
 
     if (b.currentTask === 'MOVE_TO_TREE' || b.currentTask === 'CHEW_TREE') {
-      const tree = committedTree(b, colony)
-      if (!tree || (!isTreeValidTarget(tree) && tree.chewProgress < 1)) {
-        b.targetTreeId = null
-        if (!assignTree(b, colony, world)) setTask(b, 'RETURN_HOME', b.homeLocation.u, b.homeLocation.v)
-      } else if (b.currentTask === 'CHEW_TREE' && isTreeValidTarget(tree)) {
-        chewTree(tree, work, b.energy)
-        b.hunger = clamp(b.hunger - vis * 0.045, 0, 1)
-        b.energy = clamp(b.energy - vis * 0.018, 0.05, 1)
-        const face = Math.atan2(tree.position.u - b.u, tree.position.v - b.v)
-        b.heading = wrapAngle(b.heading + clamp(wrapAngle(face - b.heading), -1.8 * vis, 1.8 * vis))
-        if (tree.chewProgress >= 1) {
-          b.carryGoal = null
+      if (assignBuilding(b, colony)) {
+        b.carryGoal = b.carryGoal ?? (damBusy(colony) ? 'dam' : b.carryGoal)
+      } else if (harvestBlocksNewCut(colony.forest, claimedBranchIds(colony), { u: b.u, v: b.v })) {
+        waitForHarvest(b)
+      } else {
+        const tree = committedTree(b, colony)
+        if (!tree || (!isTreeValidTarget(tree) && tree.chewProgress < 1)) {
+          b.targetTreeId = null
+          if (!assignTree(b, colony, world)) setTask(b, 'RETURN_HOME', b.homeLocation.u, b.homeLocation.v)
+        } else if (b.currentTask === 'CHEW_TREE' && isTreeValidTarget(tree)) {
+          chewTree(tree, work, b.energy)
+          b.hunger = clamp(b.hunger - vis * 0.045, 0, 1)
+          b.energy = clamp(b.energy - vis * 0.018, 0.05, 1)
+          const face = Math.atan2(tree.position.u - b.u, tree.position.v - b.v)
+          b.heading = wrapAngle(b.heading + clamp(wrapAngle(face - b.heading), -1.8 * vis, 1.8 * vis))
+          if (tree.chewProgress >= 1) {
+            b.carryGoal = damBusy(colony) ? 'dam' : b.carryGoal
+            setTask(b, 'FIND_BUILDING_MATERIAL', b.u, b.v)
+          }
+        } else if (b.currentTask === 'CHEW_TREE' && tree.chewProgress >= 1) {
+          b.carryGoal = damBusy(colony) ? 'dam' : b.carryGoal
           setTask(b, 'FIND_BUILDING_MATERIAL', b.u, b.v)
         }
-      } else if (b.currentTask === 'CHEW_TREE' && tree.chewProgress >= 1) {
-        b.carryGoal = null
-        setTask(b, 'FIND_BUILDING_MATERIAL', b.u, b.v)
       }
     }
 
@@ -1017,9 +1187,9 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
       const branch = committedBranch(b, colony)
       if (!branch || !isBranchBuildable(branch)) {
         b.targetBranchId = null
-        if (!assignBuilding(b, colony)) setTask(b, 'RETURN_HOME', home.u, home.v)
+        if (!assignTree(b, colony, world)) setTask(b, 'FIND_BUILDING_MATERIAL', home.u, home.v)
       } else if (dist(b, branch.u, branch.v) < 0.018 && b.taskAge > 0.42) {
-        pickupBranch(b, branch)
+        pickupBranch(b, branch, colony.forest)
         const dest = haulDest(b, world, colony)
         setTask(b, 'TRANSPORT_BRANCH', dest.u, dest.v)
       }
@@ -1027,19 +1197,42 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
 
     if (b.currentTask === 'BUILD_DAM') {
       const slot = damWorkSlot(colony.dam, b.id, 3)
-      if (dist(b, slot.u, slot.v) > 0.02 && b.carrying) {
+      const nearDam = dist(b, slot.u, slot.v) <= 0.032
+      if (b.carrying && !nearDam && b.taskAge > 4) {
         setTask(b, 'TRANSPORT_BRANCH', slot.u, slot.v)
-      } else if (b.carrying && b.taskAge > 2.8) {
+        b.taskAge = 0
+      } else if (b.carrying && nearDam && b.taskAge > 0.15) {
         const br = committedBranch(b, colony)
         if (br && br.carriedBy === b.id) {
           placeBranchOnDam(colony.dam, br, world.field, world.params, { u: b.u, v: b.v })
         }
         b.carrying = false
         b.targetBranchId = null
-        b.carryGoal = null
-        setTask(b, 'DAM_MAINTENANCE', slot.u, slot.v)
+        b.carryGoal = damBusy(colony) ? 'dam' : null
+        if (damBusy(colony)) {
+          if (!assignTree(b, colony, world)) sendToWoods(b, salt, 'FIND_BUILDING_MATERIAL')
+        } else {
+          setTask(b, 'DAM_MAINTENANCE', slot.u, slot.v)
+        }
       } else if (!b.carrying && b.taskAge > 0.5) {
+        if (damBusy(colony)) {
+          b.carryGoal = 'dam'
+          if (!assignTree(b, colony, world)) sendToWoods(b, salt, 'FIND_BUILDING_MATERIAL')
+        } else {
+          setTask(b, 'DAM_MAINTENANCE', slot.u, slot.v)
+        }
+      }
+    }
+
+    if (b.currentTask === 'DAM_MAINTENANCE') {
+      const slot = damWorkSlot(colony.dam, b.id, 3)
+      if (dist(b, slot.u, slot.v) > 0.03) {
         setTask(b, 'DAM_MAINTENANCE', slot.u, slot.v)
+      } else if (b.taskAge > 0.22) {
+        maintainDam(colony.dam, world.field, world.params, b.id, { u: b.u, v: b.v })
+        b.energy = clamp(b.energy - 0.04, 0.05, 1)
+        b.carryGoal = damBusy(colony) ? 'dam' : b.carryGoal
+        if (!assignTree(b, colony, world)) sendToWoods(b, salt, 'FIND_BUILDING_MATERIAL')
       }
     }
 
@@ -1072,9 +1265,14 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
         branch.position.u = b.u
         branch.position.v = b.v
         const dest = haulDest(b, world, colony)
-        b.currentTask = b.carryGoal === 'cache' ? 'CARRY_TO_STORAGE' : 'TRANSPORT_BRANCH'
-        b.targetU = dest.u
-        b.targetV = dest.v
+        const site = haulSite(colony, b.carryGoal, b.id)
+        if (b.carryGoal !== 'cache' && Math.hypot(b.u - site.u, b.v - site.v) < 0.05) {
+          setTask(b, b.carryGoal === 'lodge' ? 'BUILD_LODGE' : 'BUILD_DAM', site.u, site.v)
+        } else {
+          b.currentTask = b.carryGoal === 'cache' ? 'CARRY_TO_STORAGE' : 'TRANSPORT_BRANCH'
+          b.targetU = dest.u
+          b.targetV = dest.v
+        }
       }
     }
 
@@ -1115,6 +1313,9 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
       b.currentTask !== 'LODGE_MAINTENANCE' &&
       b.currentTask !== 'DISPERSE_ALONG_WATER' &&
       b.currentTask !== 'SEARCH_HABITAT' &&
+      b.currentTask !== 'FIND_TREE' &&
+      b.currentTask !== 'FIND_BRANCH' &&
+      b.currentTask !== 'FIND_BUILDING_MATERIAL' &&
       b.currentTask !== 'EVALUATE_SITE' &&
       !b.carrying
     ) {
@@ -1122,14 +1323,20 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
     }
 
     if (b.currentTask === 'MOVE_TO_TREE') {
-      const tree = committedTree(b, colony)
-      if (tree) {
-        const stand = approachPoint(tree, { u: b.u, v: b.v })
-        if (dist(b, tree.position.u, tree.position.v) < 0.026 || dist(b, stand.u, stand.v) < 0.012) {
-          setTask(b, 'CHEW_TREE', b.u, b.v)
-        } else {
-          b.targetU = stand.u
-          b.targetV = stand.v
+      if (assignBuilding(b, colony)) {
+        b.carryGoal = b.carryGoal ?? (damBusy(colony) ? 'dam' : b.carryGoal)
+      } else if (harvestBlocksNewCut(colony.forest, claimedBranchIds(colony), { u: b.u, v: b.v })) {
+        waitForHarvest(b)
+      } else {
+        const tree = committedTree(b, colony)
+        if (tree) {
+          const stand = approachPoint(tree, { u: b.u, v: b.v })
+          if (dist(b, tree.position.u, tree.position.v) < 0.026 || dist(b, stand.u, stand.v) < 0.012) {
+            setTask(b, 'CHEW_TREE', b.u, b.v)
+          } else {
+            b.targetU = stand.u
+            b.targetV = stand.v
+          }
         }
       }
     }
@@ -1187,12 +1394,8 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
     const moving =
       b.currentTask !== 'REST' &&
       b.currentTask !== 'CHEW_TREE' &&
-      b.currentTask !== 'FIND_TREE' &&
-      b.currentTask !== 'FIND_BRANCH' &&
-      b.currentTask !== 'FIND_BUILDING_MATERIAL' &&
       b.currentTask !== 'PICK_UP_BRANCH' &&
       b.currentTask !== 'BUILD_LODGE' &&
-      b.currentTask !== 'SEARCH_HABITAT' &&
       !atDamWork
     const goalU = moving ? b.targetU : b.u
     const goalV = moving ? b.targetV : b.v
@@ -1222,14 +1425,25 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
     }
 
     const far = Math.hypot(toU, toV)
-    if (moving && farGoal < 0.012) {
+    const woodJob = onLandJob || damJob || b.carrying
+    const reach = woodJob ? 0.012 : 0.008
+    if (moving && farGoal < reach) {
       const site = haulSite(colony, b.carryGoal, b.id)
       const hauling = b.currentTask === 'CARRY_TO_STORAGE' || b.currentTask === 'TRANSPORT_BRANCH'
-      if (!hauling || Math.hypot(b.u - site.u, b.v - site.v) < 0.018) {
+      if (
+        !hauling ||
+        Math.hypot(b.u - site.u, b.v - site.v) < 0.05 ||
+        Math.hypot(b.u - colony.dam.siteU, b.v - colony.dam.siteV) < 0.055
+      ) {
         arrive(b, world, colony, partner, salt)
+      } else if (hauling) {
+        const dest = haulDest(b, world, colony)
+        b.targetU = dest.u
+        b.targetV = dest.v
       }
     }
 
+    const pace = vis
     const wantHeading = atDamWork
       ? Math.atan2(colony.dam.siteU - b.u, colony.dam.siteV - b.v + 0.0002)
       : far > 0.001
@@ -1237,7 +1451,7 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
         : b.heading
     const dh = wrapAngle(wantHeading - b.heading)
     const turn = here.inRiver ? 2.35 : 1.15
-    b.heading = wrapAngle(b.heading + clamp(dh, -turn * vis, turn * vis))
+    b.heading = wrapAngle(b.heading + clamp(dh, -turn * pace, turn * pace))
 
     const aligned = 1 - clamp(Math.abs(wrapAngle(wantHeading - b.heading)) / 1.15, 0, 1)
     const arriveSlow = moving ? clamp(farGoal / 0.028, 0.22, 1) : 0
@@ -1246,7 +1460,7 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
     const burden = b.carrying && load ? 1 / (1 + load.length * 1.7 + load.woodAmount * 0.35) : 1
     const waterBoost = b.carrying && here.inRiver ? 1.35 : 1
     const cruise =
-      (swim ? 0.096 : 0.032) *
+      (metresToUv(swim ? 4.4 : woodJob ? 2.6 : 3.2)) *
       burden *
       waterBoost *
       stageSpeed(b.lifeStage ?? 'adult') *
@@ -1254,13 +1468,15 @@ export function stepColony(colony: ColonyState, world: BeaverWorld, simDt: numbe
       (0.55 + 0.45 * awake)
     const targetSpeed = !moving ? 0 : cruise * Math.max(0.35, aligned) * arriveSlow
     const accel = moving ? 1.6 : 3.8
-    b.speed = lerp(b.speed, targetSpeed, 1 - Math.exp(-accel * vis))
+    b.speed = lerp(b.speed, targetSpeed, 1 - Math.exp(-accel * pace))
     if (moving && targetSpeed > 0.004 && b.speed < 0.01) b.speed = Math.max(b.speed, 0.012)
     if (b.speed < 0.0002) b.speed = 0
 
     if (moving && b.speed > 0.0003) {
-      const step = b.speed * vis
-      const loose = onLandJob
+      b.prevU = b.u
+      b.prevV = b.v
+      const step = Math.min(b.speed * pace, Math.max(0.0004, farGoal))
+      const loose = onLandJob || woodJob || b.carrying
       const nu = b.u + Math.sin(b.heading) * step
       const nv = b.v + Math.cos(b.heading) * step
       if (tryStep(world, nu, nv, loose)) {

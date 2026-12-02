@@ -112,7 +112,7 @@ function fillSeason(state: SeasonState): SeasonState {
   state.green = s * 1 + u * 0.72 + a * 0.28 + w * 0.08
   state.warmth = u * 1 + a * 0.48 + s * 0.22 + w * 0.02
   state.vegetation = s * 0.72 + u * 1 + a * 0.52 + w * 0.16
-  state.snow = w * 0.92 + a * 0.06
+  state.snow = w * 0.92
   state.ice = w * 0.82
   state.flow = s * 1.38 + u * 0.92 + a * 0.78 + w * 0.32
   state.activity = a * 1 + s * 0.7 + u * 0.78 + w * 0.2
@@ -183,7 +183,7 @@ export function iceCover(
 ) {
   if (season.ice < 0.08) return 0
   if (!isInundated(n, u, v, hydro, sea)) return 0
-  const still = 1 - riverMask(u, v, sea) * 0.72
-  const pond = streamAlong(u, hydro) < 0.02 ? 1 : 0.28
+  const still = 1 - riverMask(u, v, sea) * 0.92
+  const pond = streamAlong(u, hydro) < 0.02 ? 1 : 0.22
   return clamp(season.ice * still * pond, 0, 1)
 }

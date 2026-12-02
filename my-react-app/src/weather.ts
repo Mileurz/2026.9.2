@@ -75,8 +75,51 @@ export function sceneAtmosphere(kind: WeatherKind) {
 }
 
 export const COVER_SIZE = 64
-const SNOW_MAX = 1.85
+/** World-unit lift at snow = 1. About 3–5 cm of light cover on the default terrain. */
+export const SNOW_LIFT = 0.07
+const SNOW_MAX = 0.52
 const WATER_MAX = 1.6
+
+function hash01(u: number, v: number, salt = 0) {
+  const x = Math.sin(u * 127.1 + v * 311.7 + salt * 19.13) * 43758.5453
+  return x - Math.floor(x)
+}
+
+/** Visual snow amount: patchy, thin, thinner at water and low banks. */
+export function visualSnow(snow: number, u: number, v: number, n = 0.12) {
+  if (snow <= 0.02) return 0
+  const speckle = hash01(u, v, 2)
+  const patch = 0.22 + 0.78 * hash01(u * 0.37, v * 0.41, 5)
+  const drift = hash01(u * 9.4, v * 7.1, 11)
+  let cover = snow * patch
+  if (speckle > 0.58) cover *= 0.03
+  else if (speckle > 0.42) cover *= 0.22
+  else if (drift > 0.66) cover *= 0.14
+  else if (speckle < 0.16) cover *= 0.42
+  if (n < 0.032) cover *= 0.03
+  else if (n < 0.05) cover *= 0.16
+  else if (n < 0.072) cover *= 0.48
+  else if (n < 0.09) cover *= 0.72
+  return cover
+}
+
+export function snowHeight(snow: number) {
+  return Math.max(0, snow) * SNOW_LIFT
+}
+
+export type SnowCut = { u: number; v: number; r: number }
+
+/** Thinner snow around tree bases, rocks, and used trails. */
+export function snowCutAt(u: number, v: number, cuts: SnowCut[] | null | undefined) {
+  if (!cuts || cuts.length === 0) return 1
+  let m = 1
+  for (let i = 0; i < cuts.length; i += 1) {
+    const cut = cuts[i]
+    const d = Math.hypot(u - cut.u, v - cut.v)
+    if (d < cut.r) m = Math.min(m, 0.12 + 0.88 * (d / cut.r))
+  }
+  return m
+}
 
 export type WeatherCover = {
   size: number
@@ -134,7 +177,7 @@ function surfaceY(
   const y = (i - x) / size
   const u = size <= 1 ? 0 : x / (size - 1)
   const v = size <= 1 ? 0 : y / (size - 1)
-  return sampleH(u, v) * heightScale + cover.snow[i] * 0.52 + cover.water[i] * 0.3
+  return sampleH(u, v) * heightScale + snowHeight(cover.snow[i]) + cover.water[i] * 0.3
 }
 
 /** Add precipitation and keep it on the mesh; rain/snow pile up over time. */
@@ -160,9 +203,10 @@ export function stepWeather(
       const u = size <= 1 ? 0 : x / (size - 1)
       const v = size <= 1 ? 0 : y / (size - 1)
       const n = sampleH(u, v)
-      const land = n > 0 ? 1 : 0.12
-      const high = n > 0.18 ? 1.35 : 1
-      snow[i] = Math.min(SNOW_MAX, snow[i] + rate * 0.32 * land * high)
+      const land = n > 0.012 ? 1 : 0.08
+      const patch = 0.4 + 0.6 * hash01(u, v, 8)
+      const wet = n < 0.032 ? 0.1 : n < 0.05 ? 0.4 : 1
+      snow[i] = Math.min(SNOW_MAX, snow[i] + rate * 0.09 * land * wet * patch)
     }
 
     for (let y = 1; y < size - 1; y += 1) {
@@ -233,11 +277,11 @@ export function tintWithCover(
     g = Math.round(g + (186 - g) * t)
     b = Math.round(b + (232 - b) * t)
   }
-  if (snow > 0.04) {
-    const t = Math.min(1, snow / 0.7)
-    r = Math.round(r + (244 - r) * t)
-    g = Math.round(g + (248 - g) * t)
-    b = Math.round(b + (252 - b) * t)
+  if (snow > 0.08) {
+    const t = Math.min(0.12, (snow - 0.08) / 2.2)
+    r = Math.round(r + (228 - r) * t)
+    g = Math.round(g + (224 - g) * t)
+    b = Math.round(b + (214 - b) * t)
   }
   return [r, g, b]
 }
@@ -250,7 +294,8 @@ export function stepSeasonCover(
   dt: number,
 ) {
   const size = cover.size
-  const k = 1 - Math.exp(-0.22 * Math.max(0, dt))
+  const thaw = Math.max(0, snowNeed) < 0.08
+  const k = 1 - Math.exp(-(thaw ? 1.15 : 0.28) * Math.max(0, dt))
   const { snow } = cover
   for (let i = 0; i < snow.length; i += 1) {
     const x = i % size
@@ -258,9 +303,12 @@ export function stepSeasonCover(
     const u = size <= 1 ? 0 : x / (size - 1)
     const v = size <= 1 ? 0 : y / (size - 1)
     const n = sampleH(u, v)
-    const land = n > 0.012 ? 1 : 0.08
-    const high = n > 0.16 ? 1.25 : 1
-    const target = Math.max(0, snowNeed) * 0.72 * land * high
+    const land = n > 0.012 ? 1 : 0.04
+    const wet = n < 0.032 ? 0.04 : n < 0.05 ? 0.18 : n < 0.072 ? 0.5 : 1
+    const patch = 0.16 + 0.84 * hash01(u, v, 3)
+    const speckle = hash01(u * 2.1, v * 1.7, 9)
+    const bare = speckle > 0.7 ? 0.06 : speckle > 0.52 ? 0.32 : 1
+    const target = Math.max(0, snowNeed) * 0.11 * land * wet * patch * bare
     snow[i] += (target - snow[i]) * k
     if (snow[i] < 0.004) snow[i] = 0
   }

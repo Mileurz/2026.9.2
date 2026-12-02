@@ -1,3 +1,5 @@
+import beaverCover from './assets/beaver-cover.png'
+
 type CoverProps = {
   folding: boolean
   onStart: () => void
@@ -21,8 +23,15 @@ export function Cover({ folding, onStart, onFoldEnd }: CoverProps) {
       </div>
 
       <div className="cover-content">
-        <p className="site-mark">Riparian wetland study</p>
-        <h1 className="cover-title">BEAVER NOISE</h1>
+        <img
+          className="cover-beaver"
+          src={beaverCover}
+          alt=""
+          width={353}
+          height={311}
+        />
+        <h1 className="cover-title">Beaver Noise</h1>
+        <p className="cover-kicker">Riparian wetland study</p>
         <button type="button" className="cover-start" onClick={onStart} disabled={folding}>
           Start
         </button>

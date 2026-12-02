@@ -411,6 +411,64 @@ function BushTree({ id }: { id: string }) {
   )
 }
 
+export function FallenLog({ id }: { id: string }) {
+  const parts = useMemo(() => {
+    const rand = makeRng(seedFrom(`${id}-log`))
+    const len = 0.52 + rand() * 0.22
+    const rRoot = 0.048 + rand() * 0.02
+    const rMid = rRoot * (0.82 + rand() * 0.14)
+    const rTip = rRoot * (0.58 + rand() * 0.18)
+    const k1: [number, number, number] = [(rand() - 0.5) * 0.07, len * (0.34 + rand() * 0.12), (rand() - 0.5) * 0.05]
+    const k2: [number, number, number] = [
+      k1[0] + (rand() - 0.5) * 0.05,
+      len * (0.62 + rand() * 0.1),
+      k1[2] + (rand() - 0.5) * 0.05,
+    ]
+    const tip: [number, number, number] = [k2[0] + (rand() - 0.5) * 0.04, len, k2[2] + (rand() - 0.5) * 0.04]
+    const trunk: { a: [number, number, number]; b: [number, number, number]; r0: number; r1: number }[] = [
+      { a: [0, 0, 0], b: k1, r0: rRoot, r1: rMid },
+      { a: k1, b: k2, r0: rMid, r1: (rMid + rTip) * 0.5 },
+      { a: k2, b: tip, r0: (rMid + rTip) * 0.5, r1: rTip },
+    ]
+    const stubs: { a: [number, number, number]; b: [number, number, number]; r0: number; r1: number }[] = []
+    const nStubs = 2 + Math.floor(rand() * 3)
+    for (let i = 0; i < nStubs; i += 1) {
+      const t = 0.22 + rand() * 0.58
+      const along = t < 0.34 ? mix3([0, 0, 0], k1, t / 0.34) : t < 0.62 ? mix3(k1, k2, (t - 0.34) / 0.28) : mix3(k2, tip, (t - 0.62) / 0.38)
+      const ang = i * 1.9 + rand() * 1.4
+      const reach = 0.07 + rand() * 0.08
+      const up = 0.02 + rand() * 0.05
+      const end: [number, number, number] = [
+        along[0] + Math.cos(ang) * reach,
+        along[1] + up,
+        along[2] + Math.sin(ang) * reach,
+      ]
+      const sr = rMid * (0.22 + rand() * 0.18)
+      stubs.push({ a: along, b: end, r0: sr, r1: sr * 0.55 })
+    }
+    return { trunk, stubs, bark: rand() > 0.5 ? '#7a5c46' : '#6a5040', pith: '#c8b08a', rRoot }
+  }, [id])
+
+  return (
+    <group>
+      {parts.trunk.map((seg, i) => (
+        <Stick key={`t${i}`} a={seg.a} b={seg.b} r0={seg.r0} r1={seg.r1} color={parts.bark} />
+      ))}
+      {parts.stubs.map((seg, i) => (
+        <Stick key={`s${i}`} a={seg.a} b={seg.b} r0={seg.r0} r1={seg.r1} color={parts.bark} />
+      ))}
+      <mesh rotation={[Math.PI * 0.5, 0, 0]} position={[0, 0.003, 0]}>
+        <circleGeometry args={[parts.rRoot * 0.92, 8]} />
+        <meshStandardMaterial color={parts.pith} roughness={0.88} />
+      </mesh>
+    </group>
+  )
+}
+
+function mix3(a: [number, number, number], b: [number, number, number], t: number): [number, number, number] {
+  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
 export function CatalogTree({ kind, id }: { kind: TreeKind; id: string }) {
   switch (kind) {
     case 'facet':

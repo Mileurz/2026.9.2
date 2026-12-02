@@ -2,7 +2,7 @@ import type { BeaverAgent, LifeStage, Sex } from './Beaver'
 import type { LodgeState } from './Lodge'
 import type { SeasonState } from './Season'
 import type { SimClock } from './SimulationEngine'
-import { DAYS_PER_YEAR, SECONDS_PER_SIM_DAY, YEAR_RATE, yearFromDays } from './SimulationEngine'
+import { DAYS_PER_YEAR, SECONDS_PER_SIM_DAY, START_DAYS, YEAR_RATE, yearFromDays } from './SimulationEngine'
 
 export { YEAR_RATE }
 
@@ -13,8 +13,11 @@ type ColonyPop = {
   reproduction: ReproductionState
   season?: SeasonState
   clock?: SimClock
-  dam?: { pieces: unknown[] }
-  forest?: { trees: { species: string; currentState: string; availability: boolean; ecoState?: string }[] }
+  dam?: { pieces: unknown[]; completion?: number }
+  forest?: {
+    trees: { species: string; currentState: string; availability: boolean; ecoState?: string }[]
+    branches?: { carriedBy: string | null; availability: boolean }[]
+  }
 }
 
 export type ReproductionState = {
@@ -29,7 +32,9 @@ export type ReproductionState = {
 export const GESTATION_DAYS = 106
 export const NATAL_CAP = 8
 export const TOTAL_CAP = 10
-export const LITTER_GAP_YEARS = 0.88
+export const LITTER_GAP_YEARS = 1
+/** Typical beaver life in this model. Senescence rises through the late teens. */
+export const BEAVER_LIFE_YEARS = 21
 
 export type ColonyCensus = {
   population: number
@@ -52,7 +57,7 @@ function hash(id: string, salt: number) {
 export function emptyReproduction(): ReproductionState {
   return {
     simYears: 0,
-    lastLitterAt: -2,
+    lastLitterAt: -1,
     pendingKits: 0,
     nextBirthIn: 0,
     nextId: 3,
@@ -72,11 +77,11 @@ export function rangeForStage(stage: LifeStage) {
     case 'kit':
       return 0.03
     case 'yearling':
-      return 0.08
+      return 0.1
     case 'subadult':
-      return 0.15
-    case 'adult':
       return 0.22
+    case 'adult':
+      return 0.34
   }
 }
 
@@ -208,9 +213,48 @@ function makeKit(
   }
 }
 
-function denReady(lodge: LodgeState, dam?: { pieces: unknown[] }) {
+function denReady(lodge: LodgeState, dam?: { pieces: unknown[]; completion?: number }) {
   if (lodge.locked && lodge.pieces.length > 0) return true
-  return (dam?.pieces.length ?? 0) >= 1
+  if ((dam?.pieces.length ?? 0) >= 1) return true
+  return (dam?.completion ?? 0) > 0.06
+}
+
+function mortalityHazard(age: number, health: number) {
+  let h = 0.0015
+  if (age < 0.35) h += 0.02
+  if (age > 16) h += (age - 16) * 0.01
+  if (age > 18) h += (age - 18) * 0.06
+  if (age > BEAVER_LIFE_YEARS) h += (age - BEAVER_LIFE_YEARS) * 0.4
+  if (health < 0.38) h += 0.015
+  return h
+}
+
+function releaseCarry(colony: ColonyPop, id: string) {
+  const branches = colony.forest?.branches
+  if (!branches) return
+  for (const br of branches) {
+    if (br.carriedBy === id) {
+      br.carriedBy = null
+      br.availability = true
+    }
+  }
+}
+
+function removeBeaver(colony: ColonyPop, id: string) {
+  const gone = colony.beavers.find((b) => b.id === id)
+  if (!gone) return
+  if (gone.partner) {
+    const partner = colony.beavers.find((b) => b.id === gone.partner)
+    if (partner && partner.partner === gone.id) partner.partner = null
+  }
+  releaseCarry(colony, id)
+  gone.carrying = false
+  gone.targetBranchId = null
+}
+
+function colonyAgeYears(clock?: SimClock) {
+  if (!clock) return 0
+  return Math.max(0, (clock.days - START_DAYS) / DAYS_PER_YEAR)
 }
 
 function pairLoners(beavers: BeaverAgent[]) {
@@ -220,7 +264,7 @@ function pairLoners(beavers: BeaverAgent[]) {
   for (const a of singles) {
     if (a.partner) continue
     let best: BeaverAgent | undefined
-    let near = 0.14
+    let near = Number.POSITIVE_INFINITY
     for (const o of singles) {
       if (o.id === a.id || o.sex === a.sex || o.partner) continue
       const d = Math.hypot(a.u - o.u, a.v - o.v)
@@ -247,13 +291,16 @@ export function stepPopulation(colony: ColonyPop, simDt: number, visDt = simDt) 
   const simDays = simDt / SECONDS_PER_SIM_DAY
   repro.simYears = years
 
+  const died: string[] = []
+  const tick = Math.floor((colony.clock?.days ?? years * DAYS_PER_YEAR) * 2000)
   for (const b of colony.beavers) {
     normalizeBeaver(b, colony.home, lodgeId)
     b.age += yearDelta
     b.lifeStage = stageForAge(b.age)
     const atDen = Math.hypot(b.u - colony.home.u, b.v - colony.home.v) < 0.024
-    if (b.hunger > 0.82 || b.energy < 0.18) b.health = clamp(b.health - visDt * 0.012, 0.2, 1)
-    else if (b.currentTask === 'REST' && atDen) b.health = clamp(b.health + visDt * 0.01, 0.2, 1)
+    if (b.age > 16) b.health = clamp(b.health - yearDelta * (0.05 + (b.age - 16) * 0.025), 0.04, 1)
+    if (b.hunger > 0.82 || b.energy < 0.18) b.health = clamp(b.health - yearDelta * 0.06, 0.04, 1)
+    else if (b.currentTask === 'REST' && atDen) b.health = clamp(b.health + yearDelta * 0.08, 0.04, 1)
     if (b.lifeStage === 'kit') {
       const carer = colony.beavers.find(
         (o) =>
@@ -262,6 +309,12 @@ export function stepPopulation(colony: ColonyPop, simDt: number, visDt = simDt) 
       )
       if (carer || atDen) b.hunger = clamp(b.hunger - visDt * 0.055, 0, 1)
     }
+    const pDie = 1 - Math.exp(-mortalityHazard(b.age, b.health) * yearDelta)
+    if (hash(b.id, tick) < pDie) died.push(b.id)
+  }
+  if (died.length > 0) {
+    for (const id of died) removeBeaver(colony, id)
+    colony.beavers = colony.beavers.filter((b) => !died.includes(b.id))
   }
 
   pairLoners(colony.beavers)
@@ -294,10 +347,16 @@ export function stepPopulation(colony: ColonyPop, simDt: number, visDt = simDt) 
         (b) =>
           b.lifeStage === 'adult' &&
           b.sex === 'female' &&
-          b.partner &&
           ((b.status ?? 'resident') === 'resident' || (b.status ?? 'resident') === 'settled'),
       )
-      const father = mother ? colony.beavers.find((b) => b.id === mother.partner) : undefined
+      let father = mother?.partner ? colony.beavers.find((b) => b.id === mother.partner) : undefined
+      if (mother && !father) {
+        father = colony.beavers.find((b) => b.id !== mother.id && b.sex === 'male' && b.lifeStage !== 'kit')
+        if (father) {
+          mother.partner = father.id
+          father.partner = mother.id
+        }
+      }
       const den = denReady(lodge, colony.dam) || (mother?.status ?? 'resident') === 'settled'
       if (mother && father && den && room && kits < 5) {
         colony.beavers.push(makeKit(colony, mother, father, lodge))
@@ -305,7 +364,7 @@ export function stepPopulation(colony: ColonyPop, simDt: number, visDt = simDt) 
         mother.health = clamp(mother.health - 0.03, 0.2, 1)
         repro.pendingKits -= 1
         repro.nextBirthIn = 0.7 + hash(mother.id, repro.nextId) * 1.1
-      } else if (!room || kits >= 5) {
+      } else if (!room || kits >= 5 || !mother || !father) {
         repro.pendingKits = 0
       }
     }
@@ -314,31 +373,37 @@ export function stepPopulation(colony: ColonyPop, simDt: number, visDt = simDt) 
 
   if (!denReady(lodge, colony.dam) && !colony.beavers.some((b) => b.status === 'settled')) return
   if (!room) return
-  if (repro.simYears - repro.lastLitterAt < LITTER_GAP_YEARS) return
-  const wintering = (colony.season?.winter ?? 0) > 0.28
-  const mating = (colony.season?.mate ?? 0) >= 0.18
-  const overdue = repro.simYears - repro.lastLitterAt > 1.02
-  if (!mating && !wintering && !overdue) return
+  const ageYears = colonyAgeYears(colony.clock)
+  if (ageYears - repro.lastLitterAt < LITTER_GAP_YEARS) return
 
   const mother = colony.beavers.find(
     (b) =>
       b.lifeStage === 'adult' &&
       b.sex === 'female' &&
-      b.partner &&
-      b.energy > 0.28 &&
-      b.health > 0.42 &&
       ((b.status ?? 'resident') === 'resident' || b.status === 'settled'),
   )
   if (!mother) return
-  const father = colony.beavers.find((b) => b.id === mother.partner && (b.lifeStage === 'adult' || b.lifeStage === 'subadult'))
+  let father = mother.partner
+    ? colony.beavers.find((b) => b.id === mother.partner && (b.lifeStage === 'adult' || b.lifeStage === 'subadult'))
+    : undefined
+  if (!father) {
+    father = colony.beavers.find(
+      (b) =>
+        b.id !== mother.id &&
+        b.sex === 'male' &&
+        (b.lifeStage === 'adult' || b.lifeStage === 'subadult') &&
+        ((b.status ?? 'resident') === 'resident' || b.status === 'settled'),
+    )
+    if (father) {
+      mother.partner = father.id
+      father.partner = mother.id
+    }
+  }
   if (!father) return
 
-  const firstLitter = repro.lastLitterAt < 0
-  const roll = hash(mother.id, Math.floor(repro.simYears * 8))
-  repro.lastLitterAt = repro.simYears
-  repro.pendingKits = firstLitter
-    ? 2 + (roll > 0.22 ? 1 : 0) + (roll > 0.62 ? 1 : 0)
-    : 2 + (roll > 0.28 ? 1 : 0) + (roll > 0.7 ? 1 : 0)
+  const roll = hash(mother.id, Math.floor(ageYears * 8))
+  repro.lastLitterAt = ageYears
+  repro.pendingKits = 1 + (roll > 0.42 ? 1 : 0)
   repro.gestationLeft = GESTATION_DAYS + (hash(mother.id, 19) - 0.5) * 10
   repro.nextBirthIn = 0
 }

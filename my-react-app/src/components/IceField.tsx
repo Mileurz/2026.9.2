@@ -9,6 +9,7 @@ import { emptySeason, iceCover } from '../simulation/Season'
 
 const SEG = 40
 
+
 const VERT = /* glsl */ `
 attribute float ice;
 varying float vIce;
@@ -21,9 +22,9 @@ void main() {
 const FRAG = /* glsl */ `
 varying float vIce;
 void main() {
-  if (vIce < 0.12) discard;
-  float a = smoothstep(0.12, 0.72, vIce) * 0.52;
-  vec3 ice = mix(vec3(0.72, 0.8, 0.84), vec3(0.9, 0.93, 0.95), smoothstep(0.2, 0.85, vIce));
+  if (vIce < 0.16) discard;
+  float a = smoothstep(0.16, 0.82, vIce) * 0.34;
+  vec3 ice = mix(vec3(0.52, 0.6, 0.64), vec3(0.7, 0.76, 0.78), smoothstep(0.22, 0.88, vIce));
   gl_FragColor = vec4(ice, a);
 }
 `
@@ -86,11 +87,12 @@ export function IceField({
       const n = carveRiver(raw, u, v, sea)
       const ice = iceCover(u, v, n, hydro, sea, colony.season)
       const y = waterSurfaceY(n, raw, u, v, hydro, sea, params.height, true)
-      pos.setXYZ(i, (u - 0.5) * params.worldSize, y + (ice > 0.12 ? 0.018 : 0), (v - 0.5) * params.worldSize)
+      pos.setXYZ(i, (u - 0.5) * params.worldSize, y + (ice > 0.16 ? 0.006 : 0), (v - 0.5) * params.worldSize)
       iceAttr.setX(i, ice)
     }
     pos.needsUpdate = true
     iceAttr.needsUpdate = true
+    geo.computeVertexNormals()
   })
 
   return <mesh ref={meshRef} geometry={geo} material={material} visible={false} raycast={() => {}} />

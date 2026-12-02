@@ -2,11 +2,13 @@ import { useFrame, useThree } from '@react-three/fiber'
 import { useLayoutEffect, useRef, type MutableRefObject } from 'react'
 import { Color, InstancedMesh, Object3D, Vector3 } from 'three'
 import { bindWorldCull } from '../visual'
+import { commitGlobe } from '../globe'
 import { getHeightField, sampleHeightField, type HeightField } from '../heightField'
 import type { NoiseParams } from '../perlin'
 import type { ColonyState } from '../simulation/Colony'
 import { carveRiver, cappedWaterN, defaultHydro } from '../simulation/Hydrology'
 import { emptySuccession, type WetlandKind, type WetlandStem } from '../simulation/Succession'
+import { channelHalfUv, valleyAxis } from '../simulation/Valley'
 
 const dummy = new Object3D()
 const KIND_COLOR: Record<WetlandKind, Color> = {
@@ -18,7 +20,33 @@ const KIND_COLOR: Record<WetlandKind, Color> = {
 }
 const deadStem = new Color('#6a5a40')
 const headColor = new Color('#5a402c')
-const shoreColor = new Color('#a89878')
+const shoreColor = new Color('#6e5840')
+const stoneColor = new Color('#8d877c')
+
+type BankStone = { u: number; v: number; s: number; yaw: number }
+
+function bankStones(): BankStone[] {
+  const seeds = [
+    { u: 0.1, side: 1.2, n: 5 },
+    { u: 0.16, side: -1.25, n: 4 },
+    { u: 0.44, side: 1.45, n: 4 },
+    { u: 0.5, side: -1.5, n: 3 },
+    { u: 0.76, side: 1.7, n: 4 },
+    { u: 0.88, side: -1.65, n: 3 },
+  ]
+  const out: BankStone[] = []
+  for (const seed of seeds) {
+    for (let i = 0; i < seed.n; i += 1) {
+      const u = seed.u + (i - seed.n * 0.5) * 0.012
+      const v = valleyAxis(u) + seed.side * (channelHalfUv(u) + 0.014 + (i % 3) * 0.007)
+      if (v < 0.06 || v > 0.94) continue
+      out.push({ u, v, s: 0.65 + (i % 3) * 0.28, yaw: i * 0.9 })
+    }
+  }
+  return out
+}
+
+const STONES = bankStones()
 const pathColor = new Color('#4a3c30')
 const seasonTint = new Color()
 const KINDS: WetlandKind[] = ['reed', 'cattail', 'sedge', 'grass', 'aquatic']
@@ -82,7 +110,7 @@ function poseStem(
     plant.scale * sy * fit * grow,
     plant.scale * sx * fit * (0.7 + grow * 0.3),
   )
-  dummy.updateMatrix()
+  commitGlobe(dummy, params.worldSize)
 }
 
 export function WetlandField({
@@ -104,6 +132,7 @@ export function WetlandField({
   const headRef = useRef<InstancedMesh>(null)
   const shoreRef = useRef<InstancedMesh>(null)
   const pathRef = useRef<InstancedMesh>(null)
+  const stoneRef = useRef<InstancedMesh>(null)
   const { camera } = useThree()
   const tick = useRef(0)
   const finger = useRef('')
@@ -116,6 +145,7 @@ export function WetlandField({
     if (headRef.current) headRef.current.count = 0
     if (shoreRef.current) shoreRef.current.count = 0
     if (pathRef.current) pathRef.current.count = 0
+    if (stoneRef.current) stoneRef.current.count = 0
   }, [])
 
   useFrame(() => {
@@ -158,7 +188,7 @@ export function WetlandField({
       poseStem(plant, field, params, hydro, veg)
       dummy.translateY(0.16 * fit * plant.scale * plant.age)
       dummy.scale.set(0.018 * fit * plant.scale, 0.028 * fit * plant.scale, 0.018 * fit * plant.scale)
-      dummy.updateMatrix()
+      commitGlobe(dummy, params.worldSize)
       headRef.current?.setMatrixAt(i, dummy.matrix)
     })
     if (headRef.current) {
@@ -170,10 +200,15 @@ export function WetlandField({
     const shores = space.oldShore.slice(0, 220)
     shores.forEach((mark, i) => {
       const y = surfaceY(field, params, mark.u, mark.v, hydro) + 0.008 * fit
-      dummy.position.set((mark.u - 0.5) * params.worldSize, y, (mark.v - 0.5) * params.worldSize)
-      dummy.rotation.set(0, mark.age * 0.05, 0)
-      dummy.scale.set(0.055 * fit, 0.008 * fit, 0.028 * fit)
-      dummy.updateMatrix()
+      const jitter = Math.abs(Math.sin(mark.u * 91 + mark.v * 37))
+      dummy.position.set(
+        (mark.u - 0.5) * params.worldSize + (jitter - 0.5) * 0.04,
+        y,
+        (mark.v - 0.5) * params.worldSize + (0.5 - jitter) * 0.03,
+      )
+      dummy.rotation.set(jitter * 0.6, mark.u * 12, jitter * 0.35)
+      dummy.scale.set((0.028 + jitter * 0.04) * fit, (0.01 + jitter * 0.012) * fit, (0.034 + (1 - jitter) * 0.03) * fit)
+      commitGlobe(dummy, params.worldSize)
       shoreRef.current?.setMatrixAt(i, dummy.matrix)
     })
     if (shoreRef.current) {
@@ -188,13 +223,27 @@ export function WetlandField({
       dummy.position.set((mark.u - 0.5) * params.worldSize, y, (mark.v - 0.5) * params.worldSize)
       dummy.rotation.set(0, 0, 0)
       dummy.scale.set(0.04 * fit, 0.004 * fit, 0.028 * fit)
-      dummy.updateMatrix()
+      commitGlobe(dummy, params.worldSize)
       pathRef.current?.setMatrixAt(i, dummy.matrix)
     })
     if (pathRef.current) {
       pathRef.current.count = paths.length
       pathRef.current.instanceMatrix.needsUpdate = true
       bindWorldCull(pathRef.current, params.worldSize)
+    }
+
+    STONES.forEach((stone, i) => {
+      const y = surfaceY(field, params, stone.u, stone.v, hydro) + 0.012 * fit
+      dummy.position.set((stone.u - 0.5) * params.worldSize, y, (stone.v - 0.5) * params.worldSize)
+      dummy.rotation.set(0.2, stone.yaw, 0.15)
+      dummy.scale.set(0.07 * fit * stone.s, 0.035 * fit * stone.s, 0.05 * fit * stone.s)
+      commitGlobe(dummy, params.worldSize)
+      stoneRef.current?.setMatrixAt(i, dummy.matrix)
+    })
+    if (stoneRef.current) {
+      stoneRef.current.count = STONES.length
+      stoneRef.current.instanceMatrix.needsUpdate = true
+      bindWorldCull(stoneRef.current, params.worldSize)
     }
   })
 
@@ -226,6 +275,10 @@ export function WetlandField({
       <instancedMesh ref={shoreRef} args={[undefined, undefined, 220]} raycast={() => {}}>
         <boxGeometry args={[1, 1, 1]} />
         <meshStandardMaterial color={shoreColor} roughness={0.98} />
+      </instancedMesh>
+      <instancedMesh ref={stoneRef} args={[undefined, undefined, 40]} raycast={() => {}} castShadow>
+        <icosahedronGeometry args={[1, 0]} />
+        <meshLambertMaterial color={stoneColor} />
       </instancedMesh>
       <instancedMesh ref={pathRef} args={[undefined, undefined, 90]} raycast={() => {}}>
         <cylinderGeometry args={[1, 1, 1, 6]} />

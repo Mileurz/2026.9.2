@@ -11,11 +11,22 @@ export const YEAR_RATE = 1 / (SECONDS_PER_SIM_DAY * DAYS_PER_YEAR)
 export const SIM_SPEEDS = [1, 5, 20, 100] as const
 export type SimSpeed = (typeof SIM_SPEEDS)[number]
 
+export const SPEED_HELP: Record<SimSpeed, string> = {
+  1: '1× plays one simulation day every 0.4 seconds of playback, about 2.4 minutes per colony year.',
+  5: '5× plays five times faster than 1× (five simulation days every 0.4 seconds).',
+  20: '20× plays twenty times faster than 1×. Work, water, and movement share this clock.',
+  100: '100× plays one hundred times faster than 1×. If the machine cannot keep up, the timeline shows the speed actually reached.',
+}
+
 export type SimClock = {
   paused: boolean
   speed: SimSpeed
   days: number
   acc: number
+  /** Playback multiplier actually integrated this frame. Below `speed` when the step cap binds. */
+  achievedSpeed?: number
+  /** Simulation seconds consumed on the latest display frame. Zero while paused. */
+  lastSimDt?: number
 }
 
 const MONTHS = [
@@ -64,13 +75,24 @@ export function monthFromDayOfYear(dayOfYear: number) {
 
 export function calendarOf(clock: SimClock) {
   const elapsed = Math.max(1, clock.days)
-  const day = Math.floor(elapsed)
   const year = Math.floor((elapsed - 1) / DAYS_PER_YEAR) + 1
   const dayOfYear = Math.floor((elapsed - 1) % DAYS_PER_YEAR) + 1
+  let rest = dayOfYear
+  let month = 'December'
+  let dayOfMonth = 31
+  for (const entry of MONTHS) {
+    if (rest <= entry.days) {
+      month = entry.name
+      dayOfMonth = rest
+      break
+    }
+    rest -= entry.days
+  }
   return {
     year,
-    month: monthFromDayOfYear(dayOfYear),
-    day,
+    month,
+    day: dayOfMonth,
+    dayOfMonth,
     dayOfYear,
   }
 }
@@ -85,11 +107,19 @@ export function pauseSim(clock: SimClock) {
   clock.acc = 0
 }
 
-/** Pull a FPS-independent slice of simulation time. Motion stays capped so high speed does not teleport agents. */
+export function resumeSim(clock: SimClock) {
+  clock.paused = false
+}
+
+/** Pull one simulation slice. Movement, work, and water all use `simDt`. */
 export function consumeSimTime(clock: SimClock, realDt: number) {
   const space = ensureClock(clock)
-  if (space.paused) return { simDt: 0, motionDt: 0, days: 0 }
-  const frame = Math.min(MAX_FRAME_DT, Math.max(0, realDt))
+  if (space.paused) {
+    space.achievedSpeed = 0
+    space.lastSimDt = 0
+    return { simDt: 0, motionDt: 0, days: 0, achievedSpeed: 0 }
+  }
+  const frame = Math.min(0.1, Math.max(0, realDt))
   space.acc += frame * space.speed
   let simDt = 0
   let n = 0
@@ -101,6 +131,8 @@ export function consumeSimTime(clock: SimClock, realDt: number) {
   if (n >= MAX_TICKS_PER_FRAME) space.acc = Math.min(space.acc, SIM_TICK)
   const days = simDt / SECONDS_PER_SIM_DAY
   space.days += days
-  const motionDt = Math.min(MAX_MOTION_DT, frame * Math.min(space.speed, 2.2))
-  return { simDt, motionDt, days }
+  const achievedSpeed = frame > 1e-4 ? simDt / frame : space.speed
+  space.achievedSpeed = achievedSpeed
+  space.lastSimDt = simDt
+  return { simDt, motionDt: simDt, days, achievedSpeed }
 }

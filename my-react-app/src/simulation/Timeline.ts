@@ -9,6 +9,23 @@ export const YEAR_SNAPSHOTS = [
 ] as const
 export const AXIS_SPAN = 20
 
+export function timelineSpan(liveAge: number, viewAge = 0) {
+  const need = Math.max(0, liveAge, viewAge)
+  if (need <= 1) return 1
+  if (need <= 2) return 2
+  if (need <= 5) return 5
+  if (need <= 10) return 10
+  return AXIS_SPAN
+}
+
+export function timelineTicks(span: number) {
+  if (span <= 1) return [0, 0.25, 0.5, 0.75, 1]
+  if (span <= 2) return [0, 0.5, 1, 1.5, 2]
+  if (span <= 5) return [0, 1, 2, 3, 5]
+  if (span <= 10) return [0, 2, 5, 10]
+  return [0, 5, 10, 15, 20]
+}
+
 export const EVENT_KINDS = [
   'founding',
   'first-tree',
@@ -16,9 +33,15 @@ export const EVENT_KINDS = [
   'first-lodge',
   'first-kits',
   'major-pond',
+  'pond-connected',
+  'overtopping',
+  'bypass-flow',
   'first-dispersal',
   'secondary-dam',
   'wetland',
+  'rainfall',
+  'flood',
+  'recession',
 ] as const
 
 export type EcoEventKind = (typeof EVENT_KINDS)[number]
@@ -30,9 +53,15 @@ export const EVENT_LABELS: Record<EcoEventKind, string> = {
   'first-lodge': 'First Lodge',
   'first-kits': 'First Kits',
   'major-pond': 'Major Pond Expansion',
+  'pond-connected': 'Connected Pond',
+  overtopping: 'Dam Overtopping',
+  'bypass-flow': 'Bypass Flow',
   'first-dispersal': 'First Dispersal',
   'secondary-dam': 'Secondary Dam',
   wetland: 'Wetland Expansion',
+  rainfall: 'Rainfall',
+  flood: 'Village flooding',
+  recession: 'Water recedes',
 }
 
 export type LandscapeCard = {
@@ -127,6 +156,8 @@ function cloneBody(colony: ColonyState): ColonyState {
     willDam: colony.willDam,
     willDamDecided: colony.willDamDecided,
     landFitAt: colony.landFitAt,
+    town: colony.town,
+    storm: colony.storm,
   })
 }
 
@@ -217,6 +248,9 @@ export function recordTimeline(colony: ColonyState) {
   if (hist.seen['first-dam'] && ((hydro?.pondArea ?? 0) > 1.8 || (hydro?.floodedArea ?? 0) > 1.1)) {
     noteEvent(colony, 'major-pond')
   }
+  if (hist.seen['first-dam'] && hydro?.pondConnected) noteEvent(colony, 'pond-connected')
+  if (hist.seen['first-dam'] && hydro?.overtopping) noteEvent(colony, 'overtopping')
+  if (hist.seen['first-dam'] && (hydro?.bypassFlow ?? 0) > 0.03) noteEvent(colony, 'bypass-flow')
   if (colony.beavers.some((b) => (b.status ?? 'resident') === 'dispersing')) {
     noteEvent(colony, 'first-dispersal')
   }
@@ -224,7 +258,7 @@ export function recordTimeline(colony: ColonyState) {
     hist.seen['first-dam'] &&
     (dam?.completion ?? 0) >= 0.58 &&
     (dam?.pieces.length ?? 0) >= 12 &&
-    age > (hist.events.find((e) => e.kind === 'first-dam')?.ageYears ?? 0) + 0.35
+    age > (hist.events.find((e) => e.kind === 'first-dam')?.ageYears ?? 0) + 21 / DAYS_PER_YEAR
   ) {
     noteEvent(colony, 'secondary-dam')
   }
@@ -235,6 +269,16 @@ export function recordTimeline(colony: ColonyState) {
     (hydro?.pondArea ?? 0) > 0.35
   ) {
     noteEvent(colony, 'wetland')
+  }
+  if (colony.storm?.active) noteEvent(colony, 'rainfall')
+  if (colony.town?.pathFlooded || colony.town?.gardenFlooded) noteEvent(colony, 'flood')
+  if (
+    hist.seen.flood &&
+    !colony.town?.pathFlooded &&
+    !colony.town?.gardenFlooded &&
+    (colony.storm?.done || !colony.storm?.active)
+  ) {
+    noteEvent(colony, 'recession')
   }
 }
 
@@ -264,6 +308,19 @@ export function returnToLive(colony: ColonyState) {
   hist.live = null
 }
 
+/** Freeze the current live landscape without discarding the stored live clock. */
+export function viewLiveClone(colony: ColonyState) {
+  const hist = ensureHistory(colony)
+  if (!hist.live) {
+    if (hist.viewingId) return false
+    hist.live = cloneBody(colony)
+  }
+  applyBody(colony, hist.live)
+  hist.viewingId = 'current'
+  pauseSim(ensureClock(colony.clock))
+  return true
+}
+
 export function scrubToAge(colony: ColonyState, ageYears: number) {
   const hist = ensureHistory(colony)
   const liveAge = liveAgeYears(colony)
@@ -281,5 +338,14 @@ export function scrubToAge(colony: ColonyState, ageYears: number) {
 export function viewingSnapshot(colony: ColonyState) {
   const hist = colony.history
   if (!hist?.viewingId) return null
+  if (hist.viewingId === 'current' && hist.live) {
+    return {
+      id: 'current',
+      ageYears: colonyAgeYears(hist.live),
+      label: 'Current landscape',
+      card: landscapeCard(hist.live),
+      colony: hist.live,
+    }
+  }
   return hist.snapshots.find((s) => s.id === hist.viewingId) ?? null
 }

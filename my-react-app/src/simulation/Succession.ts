@@ -218,6 +218,8 @@ function spawnDeadwood(forest: ForestState, tree: TreeResource) {
       inDam: false,
       inLodge: false,
       deadwood: true,
+      unreachableTries: 0,
+      skipped: false,
     })
   }
   tree.branched = true

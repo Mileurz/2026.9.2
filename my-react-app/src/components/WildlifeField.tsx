@@ -1,6 +1,7 @@
 import { useFrame } from '@react-three/fiber'
 import { useLayoutEffect, useRef, type MutableRefObject } from 'react'
 import { Color, InstancedMesh, Object3D } from 'three'
+import { commitGlobe } from '../globe'
 import { getHeightField, sampleHeightField, type HeightField } from '../heightField'
 import type { NoiseParams } from '../perlin'
 import type { ColonyState } from '../simulation/Colony'
@@ -47,7 +48,7 @@ function pose(a: WildlifeAgent, field: HeightField, params: NoiseParams, hydro =
   else if (a.kind === 'frog') dummy.scale.set(0.016 * fit * show, 0.012 * fit * show, 0.018 * fit * show)
   else if (a.kind === 'fish') dummy.scale.set(0.022 * fit * show, 0.008 * fit * show, 0.01 * fit * show)
   else dummy.scale.set(0.006 * fit * show, 0.006 * fit * show, 0.006 * fit * show)
-  dummy.updateMatrix()
+  commitGlobe(dummy, params.worldSize)
 }
 
 export function WildlifeField({

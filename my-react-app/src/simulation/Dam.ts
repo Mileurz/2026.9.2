@@ -4,11 +4,11 @@ import {
   carveRiver,
   riverCenter,
   riverDownstreamSign,
-  riverHalfWidth,
   riverWayVersion,
-  baseWaterLevelN,
 } from './Hydrology'
 import type { BranchResource } from './TreeResource'
+import { BRIDGE_U, DAM_SITE_U } from './Valley'
+import { DIM, metresToUnits, metresToUv, uvToMetres } from './Scale'
 
 export type DamPieceKind = 'branch' | 'log' | 'mud' | 'stone' | 'vegetation'
 
@@ -24,6 +24,23 @@ export type DamPiece = {
   sx: number
   sy: number
   sz: number
+  /** Set on the structural member that represents one construction segment. */
+  segmentIndex?: number
+  structural?: boolean
+}
+
+export type DamSegment = {
+  index: number
+  u: number
+  v: number
+  bed: number
+  crest: number
+  /** Metres of channel this segment is responsible for. */
+  pitchM: number
+  foundation: number
+  raised: number
+  seal: number
+  open: boolean
 }
 
 export type DamState = {
@@ -37,17 +54,16 @@ export type DamState = {
   completion: number
   density: number
   pieces: DamPiece[]
+  segments?: DamSegment[]
+  /** Bank-to-bank span in metres, measured at the site. */
+  spanM?: number
   wayVersion?: number
+  /** Simulation days with wood on the dam. */
+  buildDays: number
 }
 
 function clamp(value: number, a: number, b: number) {
   return Math.min(b, Math.max(a, value))
-}
-
-function hash(id: string, salt: number) {
-  let h = salt >>> 0
-  for (let i = 0; i < id.length; i += 1) h = Math.imul(h ^ id.charCodeAt(i), 16777619)
-  return (h >>> 0) / 4294967296
 }
 
 export function emptyDam(): DamState {
@@ -62,24 +78,84 @@ export function emptyDam(): DamState {
     completion: 0,
     density: 0,
     pieces: [],
+    buildDays: 0,
+  }
+}
+
+export function damTimeCap(buildDays: number) {
+  void buildDays
+  return 1
+}
+
+export function stepDamClock(dam: DamState, simDays: number) {
+  if (dam.buildDays === undefined) dam.buildDays = 0
+  if (dam.pieces.length > 0) dam.buildDays += Math.max(0, simDays)
+  scoreDam(dam)
+}
+
+export function damIncomplete(dam: DamState) {
+  const segs = dam.segments
+  if (!segs?.length) return (dam.pieces?.length ?? 0) > 0 && dam.completion < 0.995
+  return segs.some((seg) => !seg.open && (seg.foundation < 1 || seg.raised < 1 || seg.seal < 1))
+}
+
+function scoreDam(dam: DamState) {
+  const segs = dam.segments
+  if (!segs?.length) return
+  const n = segs.length
+  let cover = 0
+  let height = 0
+  let seal = 0
+  for (const seg of segs) {
+    cover += seg.foundation
+    height += seg.raised
+    seal += seg.seal
+  }
+  dam.completion = (cover + height + seal) / (3 * n)
+  dam.density = seal / n
+  dam.height = segs.reduce((m, seg) => Math.max(m, (seg.crest - seg.bed) * seg.raised), 0.004)
+  presentSegments(dam)
+}
+
+function bankDistance(field: HeightField, params: NoiseParams, u: number, center: number, bed: number, sign: number) {
+  const sea = params.seaLevel
+  let found = 0.03
+  let hit = false
+  for (let s = 0.004; s <= 0.1; s += 0.002) {
+    const v = clamp(center + sign * s, 0.04, 0.96)
+    const n = carveRiver(sampleHeightField(field, u, v), u, v, sea)
+    found = s
+    if (n >= bed + 0.016) {
+      hit = true
+      break
+    }
+  }
+  return { dist: found, hit }
+}
+
+/** Bank-to-bank span from the thalweg elevation, not from a fixed maximum length. */
+export function measureBanks(field: HeightField, params: NoiseParams, u: number) {
+  const c = riverCenter(u)
+  const sea = params.seaLevel
+  const bed = carveRiver(sampleHeightField(field, u, c), u, c, sea)
+  const left = bankDistance(field, params, u, c, bed, -1)
+  const right = bankDistance(field, params, u, c, bed, 1)
+  const spanUv = left.dist + right.dist + metresToUv(0.5)
+  return {
+    center: c,
+    bed,
+    left: left.dist,
+    right: right.dist,
+    leftHit: left.hit,
+    rightHit: right.hit,
+    spanUv,
+    spanM: uvToMetres(spanUv),
   }
 }
 
 export function channelHalf(field: HeightField, params: NoiseParams, u: number) {
-  const c = riverCenter(u)
-  const sea = params.seaLevel
-  const water = baseWaterLevelN()
-  let half = riverHalfWidth(sea)
-  for (let s = 0.006; s < 0.12; s += 0.003) {
-    const nL = carveRiver(sampleHeightField(field, u, clamp(c - s, 0.05, 0.95)), u, c - s, sea)
-    const nR = carveRiver(sampleHeightField(field, u, clamp(c + s, 0.05, 0.95)), u, c + s, sea)
-    if (nL >= water + 0.006 && nR >= water + 0.006) {
-      half = s
-      break
-    }
-    half = s
-  }
-  return half
+  const banks = measureBanks(field, params, u)
+  return (banks.left + banks.right) * 0.5
 }
 
 function slopeAt(field: HeightField, u: number, v: number) {
@@ -103,11 +179,12 @@ export function damSiteFits(
   if (!dam.locked) return false
   const c = riverCenter(dam.siteU)
   if (Math.abs(dam.siteV - c) > 0.055) return false
-  if (Math.abs(dam.siteU - home.u) > 0.22) return false
-  const half = channelHalf(field, params, dam.siteU)
-  if (half > 0.135 || half < 0.008) return false
-  const n = carveRiver(sampleHeightField(field, dam.siteU, c), dam.siteU, c, params.seaLevel)
-  if (n > baseWaterLevelN() + 0.02) return false
+  if (dam.siteU > BRIDGE_U - 0.08) return false
+  if (Math.abs(dam.siteU - DAM_SITE_U) > 0.16 && Math.abs(dam.siteU - home.u) > 0.28) return false
+  const banks = measureBanks(field, params, dam.siteU)
+  if (!banks.leftHit || !banks.rightHit) return false
+  const half = (banks.left + banks.right) * 0.5
+  if (half > 0.08 || half < 0.008) return false
   if (slopeAt(field, dam.siteU, c) > 9.2) return false
   return true
 }
@@ -142,107 +219,151 @@ export function ensureDamSite(
     dam.siteV = nextV
     const fits = damSiteFits(dam, field, params, home)
     if (fits && (dam.pieces.length > 0 || dam.wayVersion === way)) {
+      syncDamSegments(dam, field, params)
       if (moved && dam.pieces.length > 0) layoutDam(dam)
       dam.wayVersion = way
       return
     }
   }
-  let bestU = clamp(home.u + flow * 0.035, 0.2, 0.8)
+  let bestU = DAM_SITE_U
   let best = Number.POSITIVE_INFINITY
-  for (let k = 0; k < 16; k += 1) {
-    const u = clamp(home.u + flow * (0.018 + k * 0.007), 0.2, 0.8)
+  for (let k = 0; k < 24; k += 1) {
+    const u = clamp(DAM_SITE_U + (k - 10) * 0.012, 0.22, BRIDGE_U - 0.12)
     const half = channelHalf(field, params, u)
-    const cost = half * 5.2 + Math.abs(u - home.u) * 1.15
+    const cost = half * 5.2 + Math.abs(u - DAM_SITE_U) * 1.6 + Math.abs(u - home.u) * 0.28
     if (cost < best) {
       best = cost
       bestU = u
     }
   }
+  void flow
   dam.siteU = bestU
   dam.siteV = riverCenter(bestU)
   dam.locked = true
   dam.wayVersion = way
+  syncDamSegments(dam, field, params)
   layoutDam(dam)
 }
 
 function refreshMetrics(dam: DamState, field: HeightField, params: NoiseParams) {
-  if (dam.pieces.length === 0) {
-    dam.length = 0
+  if (!dam.segments?.length) syncDamSegments(dam, field, params)
+  if (dam.pieces.length === 0 && !dam.segments?.some((seg) => seg.foundation > 0)) {
     dam.height = 0
     dam.thickness = 0
     dam.completion = 0
     dam.density = 0
     return
   }
-  const half = channelHalf(field, params, dam.siteU)
-  const m = dam.materialAmount
-  dam.completion = 1 - Math.exp(-m / 3.1)
-  dam.length = 0.038 + dam.completion * Math.min(0.15, half * 2.25)
-  dam.height = 0.028 + dam.completion * 0.11
-  dam.thickness = 0.014 + dam.completion * 0.048
-  dam.density = Math.min(1, dam.pieces.length / (4 + dam.completion * 36))
+  if (dam.buildDays === undefined) dam.buildDays = 0
+  scoreDam(dam)
+  dam.thickness = metresToUv(0.7)
 }
 
-/** Keep sticks on the channel and spread them as the dam grows. */
-export function layoutDam(dam: DamState) {
-  if (!dam.pieces?.length) return
-  const spanL = Math.max(0.034, dam.length)
-  const spanT = Math.max(0.012, dam.thickness)
-  const crest = Math.max(0.024, dam.height)
-  const messy = 1.2 - dam.completion * 0.55
-  for (const piece of dam.pieces) {
-    const along = (hash(piece.id, 1) - 0.5) * spanL
-    const weave = Math.sin(hash(piece.id, 2) * 12.6) * spanT * 0.35
-    const drift = (hash(piece.id, 3) - 0.5) * spanT * (0.75 + hash(piece.id, 4) * 0.5) + weave
-    const low = piece.kind === 'mud' || piece.kind === 'stone'
-    piece.u = clamp(dam.siteU + drift, 0.06, 0.94)
-    piece.v = clamp(dam.siteV + along, 0.06, 0.94)
-    piece.lift = crest * (low ? 0.14 + hash(piece.id, 5) * 0.32 : 0.22 + hash(piece.id, 5) * 0.78)
-    piece.yaw = (hash(piece.id, 6) - 0.5) * messy * 1.15
-    piece.pitch = (hash(piece.id, 7) - 0.5) * 0.32
-    piece.roll = (hash(piece.id, 8) - 0.5) * 0.28
-    if (piece.kind === 'log' && piece.sx < 0.014) {
-      piece.sx = 0.02
-      piece.sy = Math.max(piece.sy * 1.9, 0.1)
-      piece.sz = 0.018
-    } else if (piece.kind === 'branch' && piece.sx < 0.01) {
-      piece.sx = 0.013
-      piece.sy = Math.max(piece.sy * 1.85, 0.08)
-      piece.sz = 0.012
-    } else if (piece.kind === 'mud' && piece.sx < 0.02) {
-      piece.sx = 0.026
-      piece.sy = Math.max(piece.sy * 1.8, 0.012)
-      piece.sz = 0.022
-    } else if (piece.kind === 'stone' && piece.sx < 0.014) {
-      piece.sx = 0.018
-      piece.sy = Math.max(piece.sy * 1.7, 0.012)
-      piece.sz = 0.016
-    } else if (piece.kind === 'vegetation' && piece.sx < 0.016) {
-      piece.sx = 0.02
-      piece.sy = Math.max(piece.sy * 1.7, 0.032)
-      piece.sz = 0.02
+export function syncDamSegments(dam: DamState, field: HeightField, params: NoiseParams) {
+  const banks = measureBanks(field, params, dam.siteU)
+  const count = Math.max(6, Math.min(10, Math.round(banks.spanM / 0.85)))
+  const pitchUv = banks.spanUv / count
+  const pitchM = banks.spanM / count
+  const left = banks.center - banks.left - metresToUv(0.25)
+  const sea = params.seaLevel
+  const previous = dam.segments ?? []
+  const segments: DamSegment[] = []
+  for (let i = 0; i < count; i += 1) {
+    const v = clamp(left + pitchUv * (i + 0.5), 0.05, 0.95)
+    const bed = carveRiver(sampleHeightField(field, dam.siteU, v), dam.siteU, v, sea)
+    const prior = previous[i]
+    segments.push({
+      index: i,
+      u: dam.siteU,
+      v,
+      bed,
+      crest: bed + 0.052,
+      pitchM,
+      foundation: prior?.foundation ?? 0,
+      raised: prior?.raised ?? 0,
+      seal: prior?.seal ?? 0,
+      open: prior?.open ?? false,
+    })
+  }
+  dam.segments = segments
+  dam.spanM = banks.spanM
+  dam.length = banks.spanUv
+  dam.siteV = banks.center
+}
+
+function neighborAhead(segments: DamSegment[], seg: DamSegment) {
+  const left = segments[seg.index - 1]
+  const right = segments[seg.index + 1]
+  const ahead = (other?: DamSegment) => (other ? other.foundation + other.raised + other.seal : 0)
+  return ahead(left) > seg.foundation + seg.raised + seg.seal + 0.4 || ahead(right) > seg.foundation + seg.raised + seg.seal + 0.4
+}
+
+export function nextSegment(dam: DamState) {
+  const segs = dam.segments
+  if (!segs?.length) return null
+  const needFoundation = segs.some((seg) => seg.foundation < 1)
+  let best: DamSegment | null = null
+  let bestScore = 99
+  for (const seg of segs) {
+    if (needFoundation && seg.foundation >= 1) continue
+    if (!needFoundation && seg.raised >= 1 && seg.seal >= 1) continue
+    const gap = neighborAhead(segs, seg) ? -0.4 : 0
+    const score = (needFoundation ? seg.foundation : seg.raised + seg.seal) + gap
+    if (score < bestScore) {
+      best = seg
+      bestScore = score
     }
   }
+  return best
 }
 
-function scatterPose(dam: DamState, key: string, salt: number, kind: DamPieceKind) {
-  const spanL = Math.max(0.034, dam.length || 0.038)
-  const spanT = Math.max(0.012, dam.thickness || 0.014)
-  const crest = Math.max(0.024, dam.height || 0.028)
-  const along = (hash(key, salt) - 0.5) * spanL
-  const drift = (hash(key, salt + 3) - 0.5) * spanT * (0.7 + hash(key, salt + 4) * 0.8)
-  const lift =
-    kind === 'mud' || kind === 'stone'
-      ? (0.14 + hash(key, salt + 5) * 0.32) * crest
-      : (0.22 + hash(key, salt + 5) * 0.78) * crest
-  return {
-    u: clamp(dam.siteU + drift, 0.06, 0.94),
-    v: clamp(dam.siteV + along, 0.06, 0.94),
-    lift,
-    yaw: (hash(key, salt + 6) - 0.5) * 1.05,
-    pitch: (hash(key, salt + 7) - 0.5) * 0.32,
-    roll: (hash(key, salt + 8) - 0.5) * 0.28,
+export function gapSegment(dam: DamState) {
+  return nextSegment(dam)
+}
+
+function presentSegments(dam: DamState) {
+  if (!dam.segments) return
+  for (const seg of dam.segments) {
+    if (seg.foundation <= 0) continue
+    let piece = dam.pieces.find((item) => item.structural && item.segmentIndex === seg.index)
+    if (!piece) {
+      piece = {
+        id: `seg-${seg.index}`,
+        kind: 'log',
+        u: seg.u,
+        v: seg.v,
+        lift: 0,
+        yaw: 0,
+        pitch: 0,
+        roll: 0,
+        sx: metresToUnits(0.2),
+        sy: metresToUnits(seg.pitchM),
+        sz: metresToUnits(0.16),
+        segmentIndex: seg.index,
+        structural: true,
+      }
+      dam.pieces.push(piece)
+    }
+    piece.u = seg.u
+    piece.v = seg.v
+    piece.sy = metresToUnits(Math.max(0.45, seg.pitchM))
+    piece.sx = metresToUnits(0.16 + 0.1 * seg.seal)
+    piece.sz = metresToUnits(0.14 + 0.08 * seg.raised)
+    piece.lift = 0.001 + (seg.crest - seg.bed) * seg.raised * 0.82
+    piece.yaw = 0
   }
+}
+
+function advanceSegment(dam: DamState, seg: DamSegment) {
+  if (seg.foundation < 1) seg.foundation = 1
+  else if (seg.raised < 1) seg.raised = 1
+  else seg.seal = 1
+  scoreDam(dam)
+}
+
+/** Anchor structural members to the segments. Delivered branches keep their own size. */
+export function layoutDam(dam: DamState) {
+  presentSegments(dam)
 }
 
 export function placeBranchOnDam(
@@ -250,105 +371,59 @@ export function placeBranchOnDam(
   branch: BranchResource,
   field: HeightField,
   params: NoiseParams,
-  at?: { u: number; v: number },
+  _at?: { u: number; v: number },
 ) {
-  if (dam.pieces.length >= 180) return
-  const kind: DamPieceKind = branch.length > 0.28 ? 'log' : 'branch'
-  const key = `${branch.id}-${dam.pieces.length}`
-  const pose = at
-    ? {
-        u: clamp(at.u + (hash(key, 11) - 0.5) * 0.006, 0.06, 0.94),
-        v: clamp(at.v + (hash(key, 12) - 0.5) * 0.008, 0.06, 0.94),
-        lift: (kind === 'log' ? 0.28 : 0.22) * Math.max(0.024, dam.height || 0.028),
-        yaw: (hash(key, 13) - 0.5) * 0.55,
-        pitch: (hash(key, 14) - 0.5) * 0.18,
-        roll: (hash(key, 15) - 0.5) * 0.16,
-      }
-    : scatterPose(dam, key, 11, kind)
+  if (!dam.segments?.length) syncDamSegments(dam, field, params)
+  const seg = nextSegment(dam)
+  if (!seg) return
+  const metres = branch.length > 2 ? 0.65 : branch.length
+  const stick = metresToUnits(metres)
+  const girth = metresToUnits(branch.diameter ?? DIM.branchDiameter)
   dam.pieces.push({
-    id: `${key}-wood`,
-    kind,
-    ...pose,
-    sx: kind === 'log' ? 0.02 : 0.013,
-    sy: kind === 'log' ? 0.09 + branch.length * 0.28 : 0.07 + branch.length * 0.24,
-    sz: kind === 'log' ? 0.018 : 0.012,
+    id: `${branch.id}-wood`,
+    kind: metres > 0.72 ? 'log' : 'branch',
+    u: seg.u,
+    v: seg.v,
+    lift: 0.004 + (seg.crest - seg.bed) * Math.max(seg.raised, 0.15),
+    yaw: 0.15,
+    pitch: 0,
+    roll: 0,
+    sx: girth,
+    sy: stick,
+    sz: girth,
+    segmentIndex: seg.index,
   })
   dam.materialAmount += Math.max(0.16, branch.woodAmount * 3.2)
   branch.inDam = true
   branch.carriedBy = null
   branch.availability = false
   branch.stored = false
+  advanceSegment(dam, seg)
   refreshMetrics(dam, field, params)
-  if (dam.pieces.length < 170 && (dam.completion > 0.04 || hash(key, 21) > 0.32)) {
-    const mud = at
-      ? {
-          u: clamp(at.u + (hash(key, 31) - 0.5) * 0.008, 0.06, 0.94),
-          v: clamp(at.v + (hash(key, 32) - 0.5) * 0.01, 0.06, 0.94),
-          lift: 0.16 * Math.max(0.024, dam.height || 0.028),
-          yaw: (hash(key, 33) - 0.5) * 0.7,
-          pitch: (hash(key, 34) - 0.5) * 0.2,
-          roll: (hash(key, 35) - 0.5) * 0.18,
-        }
-      : scatterPose(dam, key, 31, 'mud')
-    dam.pieces.push({
-      id: `${key}-mud`,
-      kind: 'mud',
-      ...mud,
-      sx: 0.024 + hash(key, 32) * 0.014,
-      sy: 0.012 + hash(key, 33) * 0.01,
-      sz: 0.02 + hash(key, 34) * 0.012,
-    })
-    dam.materialAmount += 0.08
-    refreshMetrics(dam, field, params)
-  }
 }
 
 export function maintainDam(
   dam: DamState,
   field: HeightField,
   params: NoiseParams,
-  beaverId: string,
-  at?: { u: number; v: number },
+  _beaverId: string,
+  _at?: { u: number; v: number },
 ) {
-  if (dam.pieces.length < 1 || dam.pieces.length >= 180) return
-  const kinds: DamPieceKind[] = ['mud', 'stone', 'vegetation']
-  const kind = kinds[Math.floor(hash(beaverId, dam.pieces.length + 9) * kinds.length)] as DamPieceKind
-  const key = `${beaverId}-fix-${dam.pieces.length}`
-  const pose = at
-    ? {
-        u: clamp(at.u + (hash(key, 44) - 0.5) * 0.007, 0.06, 0.94),
-        v: clamp(at.v + (hash(key, 45) - 0.5) * 0.01, 0.06, 0.94),
-        lift: (kind === 'mud' || kind === 'stone' ? 0.16 : 0.28) * Math.max(0.024, dam.height || 0.028),
-        yaw: (hash(key, 46) - 0.5) * 0.8,
-        pitch: (hash(key, 47) - 0.5) * 0.22,
-        roll: (hash(key, 48) - 0.5) * 0.2,
-      }
-    : scatterPose(dam, key, 44, kind)
-  const scale =
-    kind === 'stone'
-      ? { sx: 0.016 + hash(key, 51) * 0.01, sy: 0.012 + hash(key, 52) * 0.008, sz: 0.014 + hash(key, 53) * 0.01 }
-      : kind === 'vegetation'
-        ? { sx: 0.02, sy: 0.034 + hash(key, 54) * 0.02, sz: 0.02 }
-        : { sx: 0.026 + hash(key, 55) * 0.014, sy: 0.012, sz: 0.022 + hash(key, 56) * 0.012 }
-  dam.pieces.push({
-    id: key,
-    kind,
-    ...pose,
-    ...scale,
-  })
-  dam.materialAmount += kind === 'stone' ? 0.06 : 0.035
+  if (!dam.segments?.length) syncDamSegments(dam, field, params)
+  const seg = nextSegment(dam)
+  if (!seg) return
+  advanceSegment(dam, seg)
+  dam.materialAmount += 0.04
   refreshMetrics(dam, field, params)
 }
 
-/** A bank-to-bank work spot on the upstream face of the dam. */
-export function damWorkSlot(dam: DamState, beaverId: string, salt = 1) {
-  const span = Math.max(0.036, dam.length || 0.04)
-  const side = hash(beaverId, salt) > 0.5 ? 1 : -1
-  const along = side * (0.01 + hash(beaverId, salt + 2) * span * 0.42)
-  const upstream = -riverDownstreamSign() * (0.008 + hash(beaverId, salt + 3) * 0.012)
+/** Work position just upstream of the next unfinished segment. */
+export function damWorkSlot(dam: DamState, _beaverId: string, _salt = 1) {
+  const seg = nextSegment(dam) ?? dam.segments?.[0]
+  const upstream = -riverDownstreamSign() * metresToUv(1.2)
   return {
-    u: clamp(dam.siteU + upstream, 0.08, 0.92),
-    v: clamp(dam.siteV + along, 0.08, 0.92),
+    u: clamp((seg?.u ?? dam.siteU) + upstream, 0.08, 0.92),
+    v: clamp(seg?.v ?? dam.siteV, 0.08, 0.92),
   }
 }
 

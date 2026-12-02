@@ -1,10 +1,11 @@
 :root {
-  --sans: 'Helvetica Neue', Helvetica, Arial, sans-serif;
-  --ink: #333333;
-  --muted: #767676;
-  --line: #c5c5c5;
-  --paper: #ffffff;
-  --wash: #eceeef;
+  --sans: 'Atkinson Hyperlegible', 'Segoe UI', sans-serif;
+  --display: Fraunces, 'Iowan Old Style', Palatino, serif;
+  --ink: #3a2c22;
+  --muted: #7a6554;
+  --line: #e4d5c4;
+  --paper: #f6f1e8;
+  --wash: #efe6d8;
   --hover: #aaaaaa;
 
   font: 14px/1.5 var(--sans);

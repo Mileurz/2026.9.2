@@ -282,7 +282,7 @@ export function canDisperse(b: BeaverAgent, colony: ColonySpace) {
       o.mother !== null &&
       (o.lifeStage === 'yearling' || o.lifeStage === 'subadult' || o.lifeStage === 'adult'),
   ).length
-  return natal >= 6 || olderYoung >= 2
+  return natal >= 7 || olderYoung >= 3
 }
 
 export function beginDispersal(b: BeaverAgent, colony: ColonySpace) {

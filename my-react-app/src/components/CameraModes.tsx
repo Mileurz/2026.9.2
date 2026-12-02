@@ -1,55 +1,36 @@
 import type { CameraMode } from './CameraRig'
 
-const MODES: { id: CameraMode; label: string }[] = [
-  { id: 'free', label: 'Free' },
-  { id: 'follow', label: 'Follow' },
-  { id: 'colony', label: 'Colony' },
-  { id: 'dam', label: 'Dam' },
-  { id: 'ecology', label: 'Ecology' },
-  { id: 'compare', label: 'Before / After' },
+const VIEWS: { id: CameraMode; label: string }[] = [
+  { id: 'colony', label: 'Overview' },
+  { id: 'dam', label: 'Beavers' },
+  { id: 'town', label: 'Village' },
 ]
 
 export function CameraModes({
   mode,
-  compareSide,
   onMode,
-  onCompareSide,
+  onReset,
 }: {
   mode: CameraMode
-  compareSide: 'before' | 'after'
   onMode: (mode: CameraMode) => void
-  onCompareSide: (side: 'before' | 'after') => void
+  onReset: () => void
 }) {
+  const framed = mode === 'follow' ? 'dam' : mode === 'compare' || mode === 'ecology' || mode === 'free' ? 'colony' : mode
   return (
-    <div className="camera-bar" role="group" aria-label="Camera">
-      {MODES.map((item) => (
+    <div className="view-switch" role="group" aria-label="View">
+      {VIEWS.map((item) => (
         <button
           key={item.id}
           type="button"
-          className={`toolbar-btn ${mode === item.id ? 'is-active' : ''}`}
+          className={framed === item.id && mode !== 'free' ? 'is-active' : ''}
           onClick={() => onMode(item.id)}
         >
           {item.label}
         </button>
       ))}
-      {mode === 'compare' ? (
-        <>
-          <button
-            type="button"
-            className={`toolbar-btn ${compareSide === 'before' ? 'is-active' : ''}`}
-            onClick={() => onCompareSide('before')}
-          >
-            Before
-          </button>
-          <button
-            type="button"
-            className={`toolbar-btn ${compareSide === 'after' ? 'is-active' : ''}`}
-            onClick={() => onCompareSide('after')}
-          >
-            After
-          </button>
-        </>
-      ) : null}
+      <button type="button" className="view-reset" onClick={onReset}>
+        Reset view
+      </button>
     </div>
   )
 }
